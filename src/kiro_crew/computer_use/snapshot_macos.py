@@ -62,6 +62,7 @@ from kiro_crew.computer_use.types import (
     AX_CHILD_ATTRIBUTES,
     AX_CHILDREN,
     AX_DESCRIPTION,
+    AX_DOCUMENT,
     AX_ENABLED,
     AX_EXPANDED,
     AX_FOCUSED_UI_ELEMENT,
@@ -69,10 +70,12 @@ from kiro_crew.computer_use.types import (
     AX_ROWS,
     AX_SELECTED,
     AX_SELECTED_TEXT,
+    AX_SELECTED_TEXT_RANGE,
     AX_SUBROLE,
     AX_TITLE,
     AX_VALUE,
     AX_VISIBLE_CHILDREN,
+    AX_WINDOW,
     AX_WINDOWS,
     ELIDABLE_ROLES,
     MAX_TREE_DEPTH_LIMIT,
@@ -151,6 +154,12 @@ AX_ENHANCED_USER_INTERFACE = "AXEnhancedUserInterface"
 # The role of a page's root. A browser window walked without one shows only the
 # browser's own UI.
 AX_WEB_AREA = "AXWebArea"
+# The page's address, on that root.
+AX_URL = "AXURL"
+# Browsers whose windows have no ``AXDocument`` and whose web area names the page. Measured
+# on Safari. Its selection answers to text markers alone, which also read a password
+# field, so it is never asked for.
+PAGE_ADDRESS_BUNDLE_IDS = frozenset({"com.apple.Safari", "com.apple.SafariTechnologyPreview"})
 # Bundle ids that get the browser opt-in: Google Chrome's channels and Chromium,
 # which all build that file. It is a screen-reader-level switch, so other Chromium
 # browsers stay off the list until someone checks that they handle it the same way.
@@ -384,14 +393,10 @@ def build_snapshot(app: AppRef, req: SnapshotRequest) -> Snapshot:
                     selected_text = _selected_text(focused)
                     # The focused element may lie past the walk's budget, so its text is
                     # read here.
-                    selected_from = macos_ffi.ax_str(focused, AX_VALUE) if selected_text else ""
-                    if not selected_from and (
-                        macos_ffi.ax_read_timed_out()
-                        or macos_ffi.ax_str(focused, AX_ROLE) in LABELLED_ROLES
-                    ):
-                        # A field has a text: this one could not be read, so its part is not
-                        # shown. A web page has none, and its rows are what can tell.
-                        selected_text = ""
+                    around = _text_around(focused, selected_text)
+                    selected_text, selected_from = (
+                        ("", "") if around is None else (selected_text, around)
+                    )
 
                 snap = Snapshot(
                     app=app,
@@ -731,7 +736,7 @@ def _focused_element(app_elem: object) -> Iterator[object]:
         macos_ffi.release_all([ref] if ref is not None else [])
 
 
-def _selected_text(focused: object) -> str:
+def _selected_text(focused: object, *, longest: int = 0) -> str:
     """The operator's current text selection inside *focused*, or ``""``.
 
     Worth one AX read per snapshot because it is the difference between "there is a
@@ -748,15 +753,149 @@ def _selected_text(focused: object) -> str:
     withhold a value that is not sensitive.
 
     Whole, as the app gave it: the renderer takes every credential out of it, clips it at
-    ``text_limit`` and puts it on one line, as it does every other text.
+    ``text_limit`` and puts it on one line, as it does every other text. One of more than
+    *longest* is :class:`macos_ffi.TextTooLong`, and an element whose role does not read,
+    which can be a secure one, gives nothing.
     """
     if not focused:
         return ""
     role = macos_ffi.ax_str(focused, AX_ROLE)
     subrole = macos_ffi.ax_str(focused, AX_SUBROLE)
-    if _is_secure(role, subrole):
+    if not role or _is_secure(role, subrole):
         return ""
-    return macos_ffi.ax_str(focused, AX_SELECTED_TEXT)
+    return macos_ffi.ax_str(focused, AX_SELECTED_TEXT, longest=longest)
+
+
+def _text_around(focused: object, selected: str, *, longest: int = 0) -> "str | None":
+    """The text of *focused* that *selected* lies in, or ``None`` when it is a field's that
+    could not be read, so its part is not shown. A web page has none: its rows can tell."""
+    around = macos_ffi.ax_str(focused, AX_VALUE, longest=longest) if selected else ""
+    if around or not selected:
+        return around
+    unread = macos_ffi.ax_read_timed_out() or macos_ffi.ax_str(focused, AX_ROLE) in LABELLED_ROLES
+    return None if unread else ""
+
+
+#: The longest selection a desktop request reads. The app hands a selection over whole, so a
+#: longer one, a whole log say, is not asked for where the app tells its length.
+MAX_SELECTION_UNITS = 50_000
+#: The longest text around a selection it reads. A selection in a longer one stays out.
+MAX_AROUND_UNITS = 200_000
+#: The longest document or address it reads.
+MAX_NAME_UNITS = 4_096
+
+
+def selection_and_document(app: AppRef) -> "tuple[str | None, str, str, str]":
+    """What "this" can mean in *app*: its selected text, the text that lies in, and its window's
+    ``AXDocument``, or in Safari, whose windows have none, the page's address. Then the title
+    that window is judged by (:func:`other_space_macos.title_now`), read last.
+
+    Each as the app gives it, ``""`` for one it does not give, and ``None`` for a selection
+    that is too long, or lies in too long a text. No tree is walked, nothing is written, and the first read that times out ends the rest
+    (:func:`macos_ffi.ax_read_scope`).
+    """
+    from kiro_crew.computer_use.menu_bar_macos import BROWSER_BUNDLE_IDS  # it imports this module
+
+    with macos_ffi.ax_read_scope(), macos_ffi.ax_application(app.pid) as app_elem:
+        if not app_elem:
+            return "", "", "", ""
+        window, _err = _frontmost_window(
+            app_elem, window_id=app.window_id, window_title=app.window_title
+        )
+        if window is None:
+            return "", "", "", ""
+        try:
+            selection: "str | None" = ""
+            around: "str | None" = ""
+            page: "str | None" = ""
+            safari = app.bundle_id in PAGE_ADDRESS_BUNDLE_IDS
+            browser = app.bundle_id in BROWSER_BUNDLE_IDS
+            document = _document(window)
+            with _focused_element(app_elem) as focused:
+                inside = bool(focused) and _is_in_window(focused, window)
+                if inside and browser:
+                    page = _page_address(focused)
+                # Outside a page the focus is the address field, which selects its own text.
+                if inside and (page is not None or not browser):
+                    selection = _bounded_selection(focused)
+                    try:
+                        around = _text_around(focused, selection or "", longest=MAX_AROUND_UNITS)
+                    except macos_ffi.TextTooLong:
+                        selection = None
+                title = other_space_macos.title_now(window)
+                # Unknown, or gone to another tab or file during the reads.
+                if (
+                    title is None
+                    or _document(window) != document
+                    or (page and _page_address(focused) != page)
+                ):
+                    return "", "", "", ""
+            if around is None:
+                selection = around = ""
+            return selection, around, document or (page if safari and page else ""), title
+        finally:
+            macos_ffi.release_all([window])
+
+
+def _document(window: object) -> str:
+    """*window*'s ``AXDocument``, or ``""`` for none and for one too long to go along."""
+    try:
+        return macos_ffi.ax_str(window, AX_DOCUMENT, longest=MAX_NAME_UNITS)
+    except macos_ffi.TextTooLong:
+        return ""
+
+
+def _bounded_selection(focused: object) -> "str | None":
+    """:func:`_selected_text`, or ``None`` when it is longer than :data:`MAX_SELECTION_UNITS`."""
+    units = macos_ffi.ax_range_length(focused, AX_SELECTED_TEXT_RANGE) or 0
+    if units > MAX_SELECTION_UNITS:
+        return None
+    try:
+        return _selected_text(focused, longest=MAX_SELECTION_UNITS)
+    except macos_ffi.TextTooLong:
+        return None
+
+
+def _is_in_window(focused: object, window: object) -> bool:
+    """Whether *focused* is in *window*: the person can have gone to another window of the
+    app since the summon found this one. By the window it names, else by its ancestors."""
+    with macos_ffi.ax_owned_attr(focused, AX_WINDOW) as (owner, err):
+        if err == macos_ffi.AX_ERR_SUCCESS:
+            return macos_ffi.same_element(owner, window)
+    owned: list = []
+    try:
+        while len(owned) < MAX_TREE_DEPTH_LIMIT:
+            above = macos_ffi.ax_parent(owned[-1] if owned else focused)
+            if not above:
+                return False
+            owned.append(above)
+            if macos_ffi.same_element(above, window):
+                return True
+        return False
+    finally:
+        macos_ffi.release_all(owned)
+
+
+def _page_address(focused: object) -> "str | None":
+    """The address of the page *focused* is in: the ``AXURL`` of its outermost web area,
+    past those of frames, ``""`` when that one names none, or ``None`` while the focus is
+    outside a page. No text is read."""
+    address: "str | None" = None
+    owned: list = []
+    current: object = focused
+    try:
+        while current and len(owned) < MAX_TREE_DEPTH_LIMIT:
+            if macos_ffi.ax_str(current, AX_ROLE) == AX_WEB_AREA:
+                try:
+                    address = macos_ffi.ax_url(current, AX_URL, longest=MAX_NAME_UNITS)
+                except macos_ffi.TextTooLong:
+                    address = ""
+            current = macos_ffi.ax_parent(current)
+            if current:
+                owned.append(current)
+        return address
+    finally:
+        macos_ffi.release_all(owned)
 
 
 def _needs_manual_accessibility(
@@ -1746,4 +1885,5 @@ __all__ = [
     "build_snapshot",
     "refresh_fingerprints",
     "resolve_element",
+    "selection_and_document",
 ]

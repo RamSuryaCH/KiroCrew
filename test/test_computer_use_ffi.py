@@ -85,6 +85,7 @@ _TID_NUMBER = 22
 _TID_BOOL = 21
 _TID_DATA = 20
 _TID_ELEMENT = 400
+_TID_URL = 29
 # ``AXValue`` — DISTINCT from ``_TID_ELEMENT`` on purpose. Handing an AXValue to a
 # call expecting an element (or the reverse) is a segfault in production, so the
 # fake must be able to tell them apart or the guard against it is untested.
@@ -257,6 +258,9 @@ class _FakeCF:
         self.CFNumberCreate = _FakeFn(self._number_create)
         self.CFNumberGetValue = _FakeFn(self._number_get)
         self.CFBooleanGetTypeID = _FakeFn(lambda: _TID_BOOL)
+        self.CFURLGetTypeID = _FakeFn(lambda: _TID_URL)
+        # The URL's own string, not a new reference.
+        self.CFURLGetString = _FakeFn(self.heap.payload)
         self.CFBooleanGetValue = _FakeFn(lambda ref: bool(heap.payload(ref)))
         self.CFDataGetTypeID = _FakeFn(lambda: _TID_DATA)
         self.CFDataCreateMutable = _FakeFn(self._data_create)
@@ -823,6 +827,9 @@ class _Fakes:
 
     def new_string(self, text: str) -> int:
         return self.heap.new(_TID_STRING, text)
+
+    def new_url(self, text: str) -> int:
+        return self.heap.new(_TID_URL, self.new_string(text))
 
     def new_array(self, items: list) -> int:
         return self.heap.new(_TID_ARRAY, list(items))

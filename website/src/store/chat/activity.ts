@@ -103,13 +103,17 @@ function applyToolOutputToMessages(
   patch(state.slotMessages[safeKey(slot)])
 }
 
-/** Set `meta.done` on every tool row carrying `tid`, in the live list and the
+/** Set `meta.done`, and `meta.tool_failed` for a call that failed, on every tool row carrying `tid`, in the live list and the
  *  per-slot cache, as `applyToolOutputToMessages` writes `output`. */
-function markToolRowsDone(state: ChatState, slot: string, tid: string): void {
+function markToolRowsDone(state: ChatState, slot: string, tid: string, failed: boolean): void {
   const mark = (msgs: ChatMessage[] | undefined): void => {
     if (!Array.isArray(msgs)) return
+    // A later session can reissue an id: a row that is done already is this call's only as the
+    // newest one, and takes a failure that came after the turn's sweep closed it.
+    const newest = msgs.findLast(m => m.role === 'tool' && m.meta?.tool_call_id === tid)
     for (const m of msgs) {
-      if (m.role === 'tool' && m.meta?.tool_call_id === tid && m.meta.done !== true) m.meta = { ...m.meta, done: true }
+      if (m.role !== 'tool' || m.meta?.tool_call_id !== tid) continue
+      if (m.meta.done !== true || (failed && m === newest)) m.meta = { ...m.meta, done: true, ...(failed && { tool_failed: true }) }
     }
   }
   if (slot === state.activeSlot) mark(state.messages)
@@ -120,7 +124,7 @@ function markToolRowsDone(state: ChatState, slot: string, tid: string): void {
 /** A tool call's return, as far as surfaces that do not render its tool log see
  *  it: the scrollback copy of a spawn launch or an answered ask, and the status
  *  line moving off the call. Shared by `sseToolResult` and `markToolReturned`. */
-function noteToolReturn(state: ChatState, slot: string, tid: string | undefined, out: string, final?: boolean): void {
+function noteToolReturn(state: ChatState, slot: string, tid: string | undefined, out: string, final?: boolean, failed = false): void {
   // Land the output on the tool MESSAGE's meta as well as the tool log, for
   // the one consumer that reads scrollback rather than the tool log: the
   // inline SubagentRunCard detects a spawn_run launch by parsing
@@ -162,7 +166,7 @@ function noteToolReturn(state: ChatState, slot: string, tid: string | undefined,
   if (tid && final !== false && !isUnsafeKey(slot)) {
     // Record the return on the row itself (the server stores `done` too): a
     // row with no log entry (a transcript read mid-call, a trimmed log) reads it.
-    markToolRowsDone(state, slot, tid)
+    markToolRowsDone(state, slot, tid, failed)
     // A view that opened mid-call read `tool_running` from its page, with no log entry for the call. Once
     // the page's running calls have all returned, the quiet is the model's again, as for a live view.
     if (slot === state.activeSlot && state.slotState === 'tool_running'
@@ -386,9 +390,9 @@ export const activityReducers = {
     const own = log?.findLast(e => e.type === 'tool' && e.tool_call_id === tid)
     if (own) markEntryReturned(own)
   },
-  sseToolResult(state: ChatState, action: PayloadAction<{ slot: string; output: string; tool_call_id?: string; final?: boolean }>) {
+  sseToolResult(state: ChatState, action: PayloadAction<{ slot: string; output: string; tool_call_id?: string; final?: boolean; failed?: boolean }>) {
     const tid = action.payload.tool_call_id
-    noteToolReturn(state, action.payload.slot, tid, action.payload.output, action.payload.final)
+    noteToolReturn(state, action.payload.slot, tid, action.payload.output, action.payload.final, action.payload.failed)
     const log = action.payload.slot !== state.activeSlot
       ? state.slotActivity[action.payload.slot]?.toolLog
       : state.toolLog

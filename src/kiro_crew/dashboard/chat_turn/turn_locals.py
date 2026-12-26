@@ -257,6 +257,7 @@ class _ChatTurn:
     # A held Bot limit covers this request (``mate_held_rules``); set with ``_web_ask``.
     _bot_limit_held: "bool"
     _dir_consumed_out: "dict[str, str]"
+    _dir_not_applied: "set[str]"
     _dispatch_lock: "Lock"
     _dispatch_lock_held: "bool"
     _drained_merge_contexts: "list[dict[str, Any]]"

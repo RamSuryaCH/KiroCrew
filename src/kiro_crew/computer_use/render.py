@@ -325,6 +325,13 @@ def cleaned(snap: Snapshot) -> Snapshot:
     return shown
 
 
+def clean_selection(selected: str, around: str) -> str:
+    """*selected*, which lies in the text *around*, as :func:`cleaned` has a window's: with no
+    credential in it, and withheld when it is a part of one. Its lines stay as they are."""
+    (left,), (kept,) = credential_fields.clean_rows([(around,), (selected,)])
+    return credential_fields.WITHHELD if _lost(selected, [(around,)], [(left,)]) else kept
+
+
 def _as_a_reply_shows(snap: Snapshot) -> Snapshot:
     """The cleaned *snap* without what the final pass would take out of its whole tree.
 

@@ -1001,6 +1001,10 @@ async def _turn_open(turn: _ChatTurn) -> _Flow | None:
     # stored output keeps every frame consistent and marker-free.
     _dir_consumed_out: dict[str, str] = {}
     turn._dir_consumed_out = _dir_consumed_out
+    # The directive calls that changed nothing: their rows read as not done, whatever
+    # status the tool itself returned, on every later frame too.
+    _dir_not_applied: set[str] = set()
+    turn._dir_not_applied = _dir_not_applied
     # A terminal directive APPLIED this turn (a recorded quiet end —
     # ``session_directive_apply.TERMINAL_DIRECTIVES``) is the turn's
     # intended output. The tool tells the model to end without assistant text,

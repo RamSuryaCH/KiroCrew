@@ -255,6 +255,17 @@ describe('activity viewer reducers', () => {
     expect(state.messages[0].meta?.done).toBe(true)
   })
 
+  it('a call that failed marks its row so', () => {
+    const row = (id: string) => appendMessage({ role: 'tool', content: 'Tool: read', cls: 'msg msg-t', meta: { tool_call_id: id } })
+    let state = [row('a'), row('b')].reduce(reducer, withSlot as ReturnType<typeof reducer>)
+    state = reducer(state, sseToolResult({ slot: 'slot-1', tool_call_id: 'a', output: 'x', final: true, failed: true }))
+    state = reducer(state, sseToolResult({ slot: 'slot-1', tool_call_id: 'b', output: 'x', final: true }))
+    expect(state.messages.map(m => [m.meta?.done, m.meta?.tool_failed])).toEqual([[true, true], [true, undefined]])
+    // The turn's sweep can close a call before its own result says that it failed.
+    state = reducer(state, sseToolResult({ slot: 'slot-1', tool_call_id: 'b', output: 'x', final: true, failed: true }))
+    expect(state.messages[1].meta?.tool_failed).toBe(true)
+  })
+
   it('sseToolResult is noop without prior tool entry', () => {
     const state = reducer(withSlot, sseToolResult({ slot: 'slot-1', output: 'orphan' }))
     expect(state.toolLog).toHaveLength(0)

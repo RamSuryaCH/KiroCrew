@@ -69,6 +69,7 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
     _crew_log_sid = turn._crew_log_sid
     _crew_log_turn_no = turn._crew_log_turn_no
     _dir_consumed_out = turn._dir_consumed_out
+    _dir_not_applied = turn._dir_not_applied
     _directive_loop_id = turn._directive_loop_id
     _directive_self_wake = turn._directive_self_wake
     _directive_user_origin = turn._directive_user_origin
@@ -159,6 +160,8 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
     # stream actually reported. `stop_reason` on this event describes
     # the turn, not the tool, so it is not used here.
     _tool_terminal = event.tool_final or (event.tool_status in TERMINAL_TOOL_STATUSES)
+    #: It returned and did not do its work: failed, cancelled or refused.
+    _tool_failed = _tool_terminal and event.tool_status not in (None, "", "completed")
     _not_written = []
     if (
         _tool_terminal
@@ -450,6 +453,7 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                 )
             )
             _dir_consumed_out[event.tool_call_id] = _out
+            _dir_not_applied.add(event.tool_call_id)
             # Refusing to APPLY is not enough on its own: the record
             # the child's tool parked is keyed by the PARENT, so
             # leaving it queued would only defer the mutation to the
@@ -517,6 +521,8 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
             _record_terminal_directive(
                 turn, _applied_kind, _applied_outcome, event.tool_call_id or ""
             )
+            if not _applied_outcome.applied:
+                _dir_not_applied.add(event.tool_call_id)
             # Same surface contract as the marker path: the applier's
             # real outcome replaces the tool's own (deliberately
             # non-committal) text, re-redacted because that string
@@ -611,6 +617,7 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                     + "\n\n"
                     + unverified_directive_notice(_seen_name)
                 )
+                _dir_not_applied.add(event.tool_call_id)
                 _dir_consumed_out[event.tool_call_id] = _out
     if not _dir_tool and event.tool_call_id in _dir_consumed_out:
         # A LATER frame for a directive we already consumed: replay
@@ -648,6 +655,7 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                 )
             )
             _dir_consumed_out[event.tool_call_id] = _out
+            _dir_not_applied.add(event.tool_call_id)
         else:
             _dir_args = session_directive.decode(_out, _dir_tool)
             if _dir_args is None and event.tool_final:
@@ -675,6 +683,7 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                     # this same tool_call_id (which does not
                     # resolve _dir_tool).
                     _pending_dir_tool.pop(event.tool_call_id, None)
+                    _dir_not_applied.add(event.tool_call_id)
                     _out = _redact_tool_field(session_directive.strip_marker(_out))
                     _dir_consumed_out[event.tool_call_id] = _out
                 else:
@@ -723,6 +732,7 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                         + "\n\n"
                         + unverified_directive_notice(_dir_tool)
                     )
+                    _dir_not_applied.add(event.tool_call_id)
                     _pending_dir_tool.pop(event.tool_call_id, None)
                     _dir_consumed_out[event.tool_call_id] = _out
             if _dir_args is not None:
@@ -757,12 +767,15 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                 _record_terminal_directive(
                     turn, _dir_tool, _applied_outcome, event.tool_call_id or ""
                 )
+                if not _applied_outcome.applied:
+                    _dir_not_applied.add(event.tool_call_id)
                 _out = _redact_tool_field(_applied_one)
                 _dir_consumed_out[event.tool_call_id] = _out
             else:
                 # Recorded directive tool but no valid marker in the
                 # result — strip any stray sentinel from the transcript.
                 _out = session_directive.strip_marker(_out)
+    _tool_failed = _tool_failed or (_tool_terminal and event.tool_call_id in _dir_not_applied)
     state.broadcast_ws(
         "tool_result",
         {
@@ -776,6 +789,8 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
             # thinking again", so without this the first line of a
             # long build's output flipped it to "Thinking".
             "final": bool(_tool_terminal),
+            # Only on a call that returned undone: the row's ``tool_failed``.
+            **({"failed": True} if _tool_failed else {}),
         },
     )
     # If this tool result belongs to a native sub-agent, stream its
@@ -833,6 +848,8 @@ async def _on_tool_result(turn: _ChatTurn, event) -> None:
                 # shell's streamed stdout must leave its row running.
                 if _tool_terminal and _of_this_call:
                     _meta["done"] = True
+                    if _tool_failed:
+                        _meta["tool_failed"] = True
                 if (
                     _tcid in _terminal_directive_tcids
                     and _tcid_identifies

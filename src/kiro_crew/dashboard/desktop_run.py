@@ -276,10 +276,9 @@ async def _settle(turn: Any, outcome: Any) -> bool:
 
 def _request_is_over(slot: Any) -> None:
     """Drop the entry the panel's ask queued: no later message is that request."""
-    from kiro_crew.dashboard.handlers.computer_use_desktop_agent import CONTEXT_SOURCE as SOURCE
+    from kiro_crew.dashboard.handlers.computer_use_desktop_agent import drop_request
 
-    queue = slot._pending_context
-    queue[:] = [entry for entry in queue if entry.get("source") != SOURCE]
+    drop_request(slot)
 
 
 def summary(request: str, outcome: Any) -> str:

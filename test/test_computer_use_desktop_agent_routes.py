@@ -868,17 +868,20 @@ def test_the_request_entry_names_the_app_window_and_screen_mode() -> None:
     )
     lines = text.split("\n")
     assert lines[0] == mod.DESKTOP_AGENT_REQUEST_PREFIX
-    assert lines[2] == "Front app: Pages"
-    window = lines[3][len("Front window: ") :]
+    assert lines[2] == mod.DESKTOP_AGENT_QUESTIONS
+    assert lines[3] == "Front app: Pages"
+    window = lines[4][len("Front window: ") :]
     assert window.startswith("a b ") and len(window) == mod.TITLE_MAX_CHARS
     assert window.endswith("…")
-    assert lines[4] == f"Screen: {mod.SCREEN_SCREENSHOTS_ON}"
-    assert lines[5:] == [
+    assert lines[6] == f"Screen: {mod.SCREEN_SCREENSHOTS_ON}"
+    assert lines[1] == mod.DESKTOP_AGENT_ROUTES
+    assert lines[5] == mod.DESKTOP_AGENT_NOTHING_WENT_ALONG
+    assert lines[7:] == [
         mod.DESKTOP_AGENT_SESSIONS_ROUTING,
         mod.DESKTOP_AGENT_DRAWING,
         mod.DESKTOP_AGENT_HELPERS,
     ]
-    assert "when the person asks" in lines[6] and "for no other answer" in lines[6]
+    assert "when the person asks" in lines[8] and "for no other answer" in lines[8]
 
 
 def test_the_request_entry_with_no_app_says_unknown() -> None:
@@ -1351,9 +1354,7 @@ def desk(monkeypatch: pytest.MonkeyPatch) -> Any:
     holder = SimpleNamespace(svc=_Svc([], {}), on=True, refused=False)
     monkeypatch.setattr(enable_state, "load_state", lambda: {})
     monkeypatch.setattr(enable_state, "is_enabled", lambda _s=None: holder.on)
-    monkeypatch.setattr(
-        enable_state, "load_policy_config", lambda _s=None: SimpleNamespace(bot_name="")
-    )
+    monkeypatch.setattr(enable_state, "load_policy_config", lambda _s=None: policy.PolicyConfig())
     monkeypatch.setattr(service, "get_shared_service", lambda: holder.svc)
     monkeypatch.setattr(
         policy,

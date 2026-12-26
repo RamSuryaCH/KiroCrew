@@ -11,8 +11,9 @@ crewmate looked stuck. ``final`` is what lets the client tell them apart.
 from __future__ import annotations
 
 import pytest
-from test_nothing_to_do_directive import _drive_turn, _stub_state
+from test_nothing_to_do_directive import _core_call, _drive_turn, _result, _stub_state
 
+from kiro_crew import session_directive
 from kiro_crew.acp.types import (
     EVENT_COMPLETE,
     EVENT_TEXT_CHUNK,
@@ -58,6 +59,12 @@ async def test_streamed_output_is_not_final_and_the_completed_frame_is(tmp_path,
     await _drive_turn(state, slot, events, monkeypatch, self_wake=False)
     by_id = [(f["tool_call_id"], f["final"]) for f in _frames(state)]
     assert by_id == [("tc-build", False), ("tc-build", True), ("tc-fail", True)], by_id
+    # A return that failed says so, on the frame and on the row a reload reads.
+    failed = {f["tool_call_id"] for f in _frames(state) if f.get("failed")}
+    marked = {
+        m["meta"]["tool_call_id"] for m in slot.messages if m.get("meta", {}).get("tool_failed")
+    }
+    assert (failed, marked) == ({"tc-fail"}, {"tc-fail"})
 
 
 @pytest.mark.asyncio
@@ -103,3 +110,32 @@ async def test_the_text_after_tools_sweep_closes_calls_as_final(tmp_path, monkey
     await _drive_turn(state, slot, events, monkeypatch, self_wake=False)
     swept = [f for f in _frames(state) if f["tool_call_id"] == "tc-quiet"]
     assert swept and all(f["final"] is True for f in swept), swept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named_by_a_person", [True, False])
+async def test_a_chat_change_that_was_not_applied_is_no_done_call(
+    tmp_path, monkeypatch, named_by_a_person
+):
+    # The tool answers "requested" and returns completed; whether the title changed is
+    # known only once the gateway applied it. A second frame of the same call says the same.
+    state = _stub_state(tmp_path)
+    slot = state.get_or_create_slot("tool-frame-rename")
+    slot._titled = True
+    slot.title = "Before"
+    slot._title_origin = "user" if named_by_a_person else "auto"
+    marker = session_directive.encode("chat_rename", {"title": "After"}, "Rename requested.")
+    events = [
+        _core_call("chat_rename", "tc-name"),
+        AcpEvent(kind=EVENT_TOOL_RESULT, tool_call_id="tc-name", tool_output=marker),
+        _result(marker, "tc-name"),
+        AcpEvent(kind=EVENT_TEXT_CHUNK, text="Done."),
+        AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+    ]
+    await _drive_turn(state, slot, events, monkeypatch, self_wake=False)
+    returned = [f for f in _frames(state) if f["tool_call_id"] == "tc-name" and f["final"]]
+    assert returned, _frames(state)
+    assert returned[0].get("failed", False) is named_by_a_person, returned
+    row = next(m for m in slot.messages if m.get("meta", {}).get("tool_call_id") == "tc-name")
+    assert row["meta"].get("tool_failed", False) is named_by_a_person, row
+    assert slot.title == ("Before" if named_by_a_person else "After")

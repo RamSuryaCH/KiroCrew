@@ -22,6 +22,8 @@ from __future__ import annotations
 
 # Reuse the harness rather than forking a second set of fakes: a divergent copy
 # would drift from the real symbol table and quietly stop proving anything.
+from dataclasses import replace
+
 import pytest
 from computer_use_snapshot_macos_helpers import (  # noqa: F401 -- the fixture is requested by name
     _APP,
@@ -40,7 +42,7 @@ from computer_use_snapshot_macos_helpers import (  # noqa: F401 -- the fixture i
 # broke on the 3.10 shard. pytest inserts each test file's directory on
 # ``sys.path`` (rootdir-relative ``consider_namespace_packages``-free import mode),
 # so the bare module name is the form that always resolves.
-from test_computer_use_ffi import _H_ELEMENT, _Fakes
+from test_computer_use_ffi import _H_ELEMENT, _TID_AX_VALUE, _Fakes
 
 from kiro_crew.computer_use import macos_ffi, render, snapshot_macos
 
@@ -301,6 +303,7 @@ class TestFocusAndSelection:
         child = fakes.heap.payload(fakes.ax.attrs[(window, "AXChildren")])[0]
         fakes.ax.attrs[(_H_ELEMENT, "AXFocusedUIElement")] = child
         fakes.ax.attrs[(child, "AXWindow")] = window
+        fakes.ax.attrs[(child, "AXParent")] = window
         if selection is not None:
             fakes.ax.attrs[(child, "AXSelectedText")] = fakes.new_string(selection)
             fakes.ax.attrs[(child, "AXValue")] = fakes.new_string(f"Before. {selection} After.")
@@ -367,6 +370,121 @@ class TestFocusAndSelection:
         snap = snapshot_macos.build_snapshot(_APP, _req())
         assert snap.selected_text == ""
         assert "hunter2" not in render.render_tree(snap, text_limit=500)
+
+    def test_what_this_means_is_read_beside_the_tree(self, fakes: _Fakes):
+        """The selection keeps its lines, the document is the named window's, and every
+        reference the read took is given back."""
+        self._stage_focus(fakes, selection="line one\nline two")
+        window = fakes.heap.payload(fakes.ax.attrs[(_H_ELEMENT, "AXWindows")])[0]
+        fakes.ax.attrs[(window, "AXDocument")] = fakes.new_string("file:///Users/ana/a.txt")
+        before = len(fakes.heap.live)
+        assert snapshot_macos.selection_and_document(_APP)[::2] == (
+            "line one\nline two",
+            "file:///Users/ana/a.txt",
+        )
+        assert len(fakes.heap.live) == before
+
+    @pytest.mark.parametrize("role", ["secure", "unread"])
+    def test_what_this_means_holds_no_secure_selection(self, fakes: _Fakes, role: str):
+        child = self._stage_focus(fakes, selection="hunter2", secure=role == "secure")
+        if role == "unread":
+            del fakes.ax.attrs[(child, "AXRole")]
+        assert snapshot_macos.selection_and_document(_APP)[::2] == ("", "")
+
+    @pytest.mark.parametrize("owner", ["its own", "another", "unread"])
+    def test_a_selection_in_another_window_is_not_this(self, fakes: _Fakes, owner: str):
+        """The person can go to another window of the app after the summon found this one."""
+        child = self._stage_focus(fakes, selection="the other text")
+        window = fakes.heap.payload(fakes.ax.attrs[(_H_ELEMENT, "AXWindows")])[0]
+        fakes.ax.attrs[(window, "AXDocument")] = fakes.new_string("file:///Users/ana/a.txt")
+        if owner == "unread":
+            del fakes.ax.attrs[(child, "AXParent")], fakes.ax.attrs[(child, "AXWindow")]
+        else:
+            named = window if owner == "its own" else fakes.new_element()
+            fakes.ax.attrs[(child, "AXWindow")] = named
+        assert snapshot_macos.selection_and_document(_APP)[::2] == (
+            "the other text" if owner == "its own" else "",
+            "file:///Users/ana/a.txt",
+        )
+
+    @pytest.mark.parametrize("told", [True, False])
+    def test_a_selection_too_long_is_named_and_not_copied(self, fakes: _Fakes, monkeypatch, told):
+        """Where the app tells the length, the text is not even asked for."""
+        monkeypatch.setattr(snapshot_macos, "MAX_SELECTION_UNITS", 8)
+        child = self._stage_focus(fakes, selection="short" if told else "123456789")
+        if told:
+            box = fakes.heap.new(_TID_AX_VALUE, (4, (0, 9)))
+            fakes.ax.attrs[(child, "AXSelectedTextRange")] = box
+        window = fakes.heap.payload(fakes.ax.attrs[(_H_ELEMENT, "AXWindows")])[0]
+        fakes.ax.attrs[(window, "AXDocument")] = fakes.new_string("file:///a.txt")
+        assert snapshot_macos.selection_and_document(_APP)[::2] == (None, "file:///a.txt")
+
+    def test_a_selection_in_too_long_a_text_is_not_read_with_it(self, fakes: _Fakes, monkeypatch):
+        monkeypatch.setattr(snapshot_macos, "MAX_AROUND_UNITS", 8)
+        self._stage_focus(fakes, selection="text")
+        assert snapshot_macos.selection_and_document(_APP)[0] is None
+
+    def test_a_window_whose_title_is_not_known_gives_nothing(self, fakes: _Fakes, monkeypatch):
+        """A sheet of a refused document has no title of its own: nobody can judge it."""
+        monkeypatch.setattr(snapshot_macos.other_space_macos, "title_now", lambda _w: None)
+        self._stage_focus(fakes, selection="text")
+        assert snapshot_macos.selection_and_document(_APP) == ("", "", "", "")
+
+    def test_a_tab_that_changed_during_the_read_gives_nothing(self, fakes: _Fakes, monkeypatch):
+        self._stage_focus(fakes, selection="of the next tab")
+        window = fakes.heap.payload(fakes.ax.attrs[(_H_ELEMENT, "AXWindows")])[0]
+        fakes.ax.attrs[(window, "AXDocument")] = fakes.new_string("https://ex.com/a")
+        real = snapshot_macos._selected_text
+
+        def tab_goes(focused: object, **kwargs: int) -> str:
+            fakes.ax.attrs[(window, "AXDocument")] = fakes.new_string("https://ex.com/b")
+            return real(focused, **kwargs)
+
+        monkeypatch.setattr(snapshot_macos, "_selected_text", tab_goes)
+        assert snapshot_macos.selection_and_document(_APP) == ("", "", "", "")
+
+    def _stage_page(self, fakes: _Fakes) -> int:
+        """A field in a frame of a page: the page's web area holds the frame's."""
+        child = self._stage_focus(fakes)
+        page, frame = (_stage_element(fakes, {"role": "AXWebArea"}) for _ in range(2))
+        fakes.ax.attrs[(page, "AXURL")] = fakes.new_url("https://ex.com/a?q=1")
+        fakes.ax.attrs[(frame, "AXURL")] = fakes.new_url("https://ads.example/")
+        fakes.ax.attrs[(child, "AXParent")] = frame
+        fakes.ax.attrs[(frame, "AXParent")] = page
+        window = fakes.heap.payload(fakes.ax.attrs[(_H_ELEMENT, "AXWindows")])[0]
+        fakes.ax.attrs[(page, "AXParent")] = window
+        return page
+
+    def test_safari_names_the_page_around_the_focus(self, fakes: _Fakes):
+        page = self._stage_page(fakes)
+        safari = replace(_APP, bundle_id="com.apple.Safari")
+        before = len(fakes.heap.live)
+        assert snapshot_macos.selection_and_document(safari)[::2] == ("", "https://ex.com/a?q=1")
+        assert len(fakes.heap.live) == before
+        # A value that is no URL is not read as one, and a frame's address is not the page's.
+        fakes.ax.attrs[(page, "AXURL")] = fakes.new_bool(True)
+        assert snapshot_macos.selection_and_document(safari)[::2] == ("", "")
+
+    @pytest.mark.parametrize(
+        "browser", ["com.apple.Safari", "com.google.Chrome", "com.microsoft.edgemac"]
+    )
+    def test_a_browsers_address_field_is_no_selection(self, fakes: _Fakes, browser: str):
+        """It selects the whole address, its query too, as it takes the focus."""
+        self._stage_focus(fakes, selection="https://ex.com/a?q=1")
+        app = replace(_APP, bundle_id=browser)
+        assert snapshot_macos.selection_and_document(app)[::2] == ("", "")
+        assert snapshot_macos.selection_and_document(_APP)[0] == "https://ex.com/a?q=1"
+
+    def test_a_long_address_leaves_the_selection(self, fakes: _Fakes, monkeypatch):
+        monkeypatch.setattr(snapshot_macos, "MAX_NAME_UNITS", 20)
+        self._stage_focus(fakes, selection="one line")
+        window = fakes.heap.payload(fakes.ax.attrs[(_H_ELEMENT, "AXWindows")])[0]
+        fakes.ax.attrs[(window, "AXDocument")] = fakes.new_string("https://ex.com/" + "a" * 20)
+        assert snapshot_macos.selection_and_document(_APP)[::2] == ("one line", "")
+
+    def test_a_web_view_of_another_app_names_no_page(self, fakes: _Fakes):
+        self._stage_page(fakes)
+        assert snapshot_macos.selection_and_document(_APP)[::2] == ("", "")
 
     def test_a_selection_cannot_forge_tree_lines(self, fakes: _Fakes):
         """Same injection surface as a window title: the tree's structure IS its
