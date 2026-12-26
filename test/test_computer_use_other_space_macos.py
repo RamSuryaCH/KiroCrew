@@ -214,6 +214,28 @@ class TestListing:
         assert policy.check_app(app, PolicyConfig()) is not None
 
 
+@pytest.mark.parametrize("state", ["hidden", "minimized"])
+class TestAnAppWithoutAWindowToSee:
+    """Through the whole driver; ``test_computer_use_window_state_macos.py`` has the rest."""
+
+    @pytest.fixture
+    def there(self, fakes: _Fakes, parked, monkeypatch, state) -> None:
+        parked.elsewhere = set()
+        monkeypatch.setattr(macos_skylight, "on_current_space", frozenset, raising=False)
+        (window,) = _stage_windows(fakes, [("Plan", _THERE, True)])
+        where = (_H_ELEMENT, "AXHidden") if state == "hidden" else (window, "AXMinimized")
+        fakes.ax.attrs[where] = fakes.new_bool(True)
+
+    def test_it_is_listed_with_its_state(self, there, state):
+        apps = macos_driver.MacOSBackend().list_apps().apps
+        assert [app.window_title for app in apps] == ["Inbox", "Plan"]
+        assert f"({state}, not on the user's screen)" in render.render_apps(apps)
+
+    def test_it_is_read_where_it_is(self, there, state):
+        snap = snapshot_macos.build_snapshot(apps_macos.resolve_app("Slides"), _req())
+        assert _walked(snap) == ["in Plan"]
+
+
 class TestReading:
     @pytest.mark.parametrize("attribute", ["AXFocusedWindow", "AXMainWindow"])
     def test_a_window_the_app_does_not_list_is_read_by_attribute(
@@ -957,6 +979,31 @@ class TestKeys:
             fakes.hit.other_pid = 0
         assert _elsewhere().may_drive(alert) is (True if may else None)
 
+    @pytest.mark.parametrize(("beside", "may"), [("Notes", True), ("Kiro Crew", False)])
+    def test_a_window_that_is_hidden_or_minimized_counts_too(
+        self, fakes: _Fakes, parked, beside, may
+    ):
+        """It is on this desktop and not on the screen, and only the window list names it."""
+        (alert,) = _stage_windows(fakes, [("", _THERE_TOO, True)])
+        fakes.ax.attrs[(_H_ELEMENT, "AXFocusedWindow")] = alert
+        parked.shown, parked.elsewhere = [_win(_HERE, "Inbox", pid=99)], set()
+        parked.hidden = [_win(_THERE_TOO, ""), _win(_THERE, beside)]
+        assert _elsewhere().may_drive(alert) is may
+
+    @pytest.mark.parametrize("space", ["here", "there", "hidden"])
+    def test_a_title_of_the_window_list_counts_for_a_window_with_another_one(
+        self, fakes: _Fakes, parked, space
+    ):
+        """Accessibility gives the document an allowed title, and the window list a refused one."""
+        alert, document = _stage_windows(fakes, [("", _THERE_TOO, True), ("Plan", _THERE, False)])
+        fakes.ax.attrs[(_H_ELEMENT, "AXFocusedWindow")] = alert
+        fakes.ax.attrs[(_H_ELEMENT, "AXWindows")] = fakes.new_array([alert, document])
+        windows = [_win(_THERE_TOO, ""), _win(_THERE, "Kiro Crew")]
+        parked.shown = windows if space == "here" else [_win(_HERE, "Inbox", pid=99)]
+        parked.hidden = [] if space == "here" else windows
+        parked.elsewhere = {_THERE, _THERE_TOO} if space == "there" else set()
+        assert _elsewhere().may_drive(alert) is False
+
     def test_the_look_ends_at_the_first_window_that_does_not_answer(
         self, fakes: _Fakes, parked, monkeypatch
     ):
@@ -1263,6 +1310,7 @@ class TestTheSpaceRead:
 
     def test_only_a_window_with_a_space_and_not_the_current_one_counts(self, spi):
         assert macos_skylight.on_other_spaces([10, 20, 21, 22]) == {20}
+        assert macos_skylight.on_current_space([10, 20, 21, 22]) == {10, 21}
 
     @pytest.mark.parametrize("name", ["connection", "active_space", "spaces_for_windows"])
     def test_without_one_of_the_reads_none_counts(self, spi, name):
@@ -1286,6 +1334,15 @@ async def test_an_app_there_is_not_drawn_on(world, editor, item) -> None:  # noq
     editor.app = replace(editor.app, other_space=True)
     with pytest.raises(drawing.DrawRefused, match="on another desktop"):
         await world.draw(item, app="Editor")
+    assert not editor.walks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item", ["line", "ring"])
+async def test_a_hidden_app_is_not_drawn_on(world, editor, item) -> None:  # noqa: F811
+    editor.app = replace(editor.app, off_screen="hidden")
+    with pytest.raises(drawing.DrawRefused, match="it is hidden"):
+        await world.draw(LINE if item == "line" else RING, app="Editor")
     assert not editor.walks
 
 
