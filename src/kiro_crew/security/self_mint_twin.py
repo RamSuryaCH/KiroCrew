@@ -1395,7 +1395,7 @@ def _mint_frame_view_uncached(text_lower: str, raw_text: "str | None" = None) ->
 
 
 def _mint_frame_view(text_lower: str, raw_text: "str | None" = None) -> _MintFrameView:
-    """The frame view, with a fail-closed fallback if a reader ever raises."""
+    """The frame view. A reader that raises surfaces as _TwinCapReached, which fails closed."""
     from .shell_commands import _CALL_VIEWS
 
     memo = _CALL_VIEWS.get()
@@ -1404,8 +1404,8 @@ def _mint_frame_view(text_lower: str, raw_text: "str | None" = None) -> _MintFra
         return memo[key]
     try:
         view = _mint_frame_view_uncached(text_lower, raw_text)
-    except Exception:
-        view = _MintFrameView((_MintFrame(text_lower, text_lower),), False, 1, {})
+    except Exception as exc:  # judged() skips a root-only view: take the cap's verdict
+        raise _TwinCapReached from exc
     if memo is not None:
         memo[key] = view
     return view
@@ -1440,7 +1440,7 @@ def _argument_only_variables(text_lower: str) -> "frozenset[str]":
     if text_lower.startswith("running: running: "):
         # Only one kiro-cli title prefix is read past.
         return frozenset()
-    view = _mint_frame_view(text_lower)
+    view = _mint_frame_view(text_lower)  # _TwinCapReached reaches judged(), which fails closed
     if not view.context_safe:
         return frozenset()
     frame_sources = [
@@ -1765,7 +1765,7 @@ def twinned(predicate: "Callable[..., bool]") -> "Callable[..., bool]":
                     return True
 
             view = _mint_frame_view(text_lower, raw_text)
-            sources = [frame.bound for frame in view.frames]
+            sources = [frame.bound.lower() for frame in view.frames]  # raw frames keep case
             raw_sources = None
             if raw_text is not None and raw_text.lower() == text_lower:
                 # Local: argv_floor_self imports this module for _is_credential_mint.

@@ -1947,9 +1947,27 @@ def test_frame_bindings_follow_bash_subshells_and_unset(command: str) -> None:
 
 
 def test_a_long_eval_chain_is_bounded_and_fails_closed() -> None:
-    import time
+    from kiro_crew.security import self_mint_twin
 
     command = "eval " * 3000 + "kirocrew 'token"
-    started = time.monotonic()
     assert security.is_denied(command) is not None
-    assert time.monotonic() - started < 10
+    # Bounded by the frame cap rather than a clock: the view stops at the cap.
+    with pytest.raises(self_mint_twin._TwinCapReached):
+        self_mint_twin._mint_frame_view(command.lower(), command)
+
+
+_NESTED_TWIN_MINT = 'bash -c "T=`: \\"\'\\"; echo token`; kirocrew \\$T"'
+
+
+def test_a_nested_mint_past_the_frame_cap_fails_closed() -> None:
+    # Past the twin's 64-frame cap the frame view raises; the guard must take the
+    # cap's fail-closed verdict, not a root-only view it then skips.
+    command = "".join(f"eval echo{i};" for i in range(70)) + " " + _NESTED_TWIN_MINT
+    assert security.is_denied(command) is not None
+
+
+def test_a_nested_frame_is_judged_in_lowercase() -> None:
+    # A frame bound from the submitted text keeps its case; the predicate reads lowercase.
+    command = 'eval "T=\\`: \\"\'\\"; echo token\\`; kirocrew \\$T"'
+    assert security.is_denied(command) is not None
+    assert security.is_denied(command.replace("kirocrew", "KiroCrew")) is not None
