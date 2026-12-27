@@ -1123,6 +1123,7 @@ async def _turn_admit(turn: _ChatTurn) -> _Flow | None:
     # skips the unattended check the manager runs for every other acquire.
     # A person's own turn marks its claims, so a ``cron:``-keyed KAS session it
     # starts projects the folder agent's hooks (``kas_project_hooks.PERSON_TURN``).
+    from kiro_crew.acp.kas_hung_start import patient_start
     from kiro_crew.agent_sdk.kas_project_hooks import person_turn_claim
     from kiro_crew.agent_sdk.spec_hooks_reproject import reproject_person_turn
 
@@ -1131,7 +1132,7 @@ async def _turn_admit(turn: _ChatTurn) -> _Flow | None:
         started_again = False
         while True:
             try:
-                with person_turn_claim(_person_turn):
+                with person_turn_claim(_person_turn), patient_start(started_again):
                     return await state.sessions.get_or_create(
                         session_key,
                         wait_if_busy=wait_if_busy,
