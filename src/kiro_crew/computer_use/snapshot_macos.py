@@ -52,11 +52,13 @@ from typing import Iterator
 
 from kiro_crew import platform_compat
 from kiro_crew.computer_use import (
+    credential_fields,
     macos_ffi,
     other_space_macos,
     session_macos,
     stuck_windows,
     walk_stop,
+    walk_view_macos,
 )
 from kiro_crew.computer_use.types import (
     AX_CHILD_ATTRIBUTES,
@@ -85,6 +87,8 @@ from kiro_crew.computer_use.types import (
     AppRef,
     ComputerUseError,
     ElementRec,
+    ListRows,
+    RowsBeside,
     Snapshot,
     SnapshotRequest,
 )
@@ -280,6 +284,11 @@ class WalkStats:
     # entries were still on the stack: each is a branch of the tree never read.
     stop: str = ""
     pending: int = 0
+    # The lists of which only the rows in view were read (``walk_view_macos``), what stands
+    # around those rows, and how many others there are.
+    lists: tuple[ListRows, ...] = ()
+    beside: tuple[RowsBeside, ...] = ()
+    rows_unread: int = 0
 
 
 def build_snapshot(app: AppRef, req: SnapshotRequest) -> Snapshot:
@@ -319,6 +328,8 @@ def build_snapshot(app: AppRef, req: SnapshotRequest) -> Snapshot:
     ``AXUIElementCopyAttributeValue`` are both Create-Rule calls, and skipping the
     releases measured at ~400KB of permanent growth per walk.
     """
+    # Every fresh read decides anew how it reads each list.
+    req = replace(req, lists=None)
     shown = other_space_macos.is_shown(app.window_id, app.pid)
     with macos_ffi.ax_read_scope(), macos_ffi.ax_application(app.pid) as app_elem:
         if not app_elem:
@@ -417,6 +428,9 @@ def build_snapshot(app: AppRef, req: SnapshotRequest) -> Snapshot:
                     selected_text=selected_text,
                     web_page=_holds_page(app, stats),
                     selected_from=selected_from,
+                    lists=stats.lists,
+                    beside=stats.beside,
+                    rows_unread=stats.rows_unread,
                 )
                 return other_space_macos.placed(snap, shown)
             finally:
@@ -1171,8 +1185,40 @@ def _walk(
             run.held_upto += 1
             held += 1
 
-    def push(children: list, depth: int, role: str) -> None:
+    lists = walk_view_macos.Lists(req.lists)
+
+    def row_texts(row: object) -> "tuple[str, ...] | None":
+        """The texts of a list *row* that gets no record, in the order of a walk.
+
+        ``None`` for a row that was not read to its end. A timeout here ends no other read.
+        """
+        nonlocal saw_secure
+        found: list[str] = []
+        rest, looked = [macos_ffi.retain(row)], 0
+        with macos_ffi.ax_read_scope() as scope:
+            while rest and looked < walk_view_macos.MAX_ROW_ELEMENTS:
+                element = rest.pop()
+                looked += 1
+                role = macos_ffi.ax_str(element, AX_ROLE)
+                if _is_secure(role, macos_ffi.ax_str(element, AX_SUBROLE)):
+                    saw_secure = True
+                else:
+                    found += (_title(element, role, secure=False), _first_text(element)[0])
+                rest.extend(reversed(read_children(element, role)))
+                macos_ffi.release_all([element])
+                if scope.timed_out or time.monotonic() >= deadline:
+                    break
+            whole = not rest and not scope.timed_out and time.monotonic() < deadline
+        macos_ffi.release_all(rest)
+        return tuple(found) if whole else None
+
+    def push(
+        children: list, depth: int, role: str, view: "walk_view_macos.View | None" = None
+    ) -> None:
         """Push *children* at *depth* as one sibling group, the first on top.
+
+        The rows of a *view* get a mark before each and after the last, so the walk knows
+        which records are whose.
 
         The rows for the later ones are held once the first is listed, so the first
         child is never left without a row for its siblings' sake.
@@ -1180,7 +1226,11 @@ def _walk(
         # A table's rows are listed with their cells, so no row is held for a later row.
         run = None if role in ROW_BEARING_ROLES else _Siblings(len(children))
         for position in range(len(children) - 1, -1, -1):
+            if view is not None and position == view.count - 1:
+                stack.append((walk_view_macos.Mark(view), depth, False, None, 0))
             stack.append((children[position], depth, True, run, position))
+            if view is not None and position < view.count:
+                stack.append((walk_view_macos.Mark(view), depth, False, None, 0))
 
     # (element, depth, owned, run, position): ``owned`` is False only for the caller's
     # root, and ``run`` is the sibling group the element is child ``position`` of when
@@ -1198,9 +1248,12 @@ def _walk(
                 # the tree the model is shown is incomplete and must say so.
                 time_truncated = True
                 truncated = True
-                pending = len(stack)
+                pending = _count(stack)
                 break
             element, depth, owned, run, position = stack.pop()
+            if isinstance(element, walk_view_macos.Mark):
+                element.view.reached(len(records), full=full)
+                continue
             release_me = owned
             if run is not None:
                 if 0 < position <= run.held_upto:
@@ -1265,14 +1318,18 @@ def _walk(
                     () if secure else macos_ffi.ax_actions(element, limit=MAX_ACTIONS_PER_NODE)
                 )
 
-                children = read_children(element, role)
+                view = None
+                if role in ROW_BEARING_ROLES:
+                    name = f"{role}|{subrole}|{credential_fields.text_key(title)}"
+                    view = lists.view(element, name, row_texts)
+                children = read_children(element, role) if view is None else view.children
                 if _is_elidable(role, title, value, actions, children):
                     # Elided: children inherit the parent's depth so the visible
                     # tree does not gain a level of indentation for a node nobody
                     # can see.
                     if run is not None:
                         hold(run, position)
-                    push(children, depth, role)
+                    push(children, depth, role, view)
                     continue
 
                 index = len(records)
@@ -1327,25 +1384,34 @@ def _walk(
                     break
                 if run is not None:
                     hold(run, position)
-                push(children, depth + 1, role)
+                push(children, depth + 1, role, view)
             finally:
                 if release_me:
                     macos_ffi.release_all([element])
+    except walk_view_macos.ListChanged:
+        # An index from before names nothing here, as when no element is at it.
+        truncated = True
     finally:
         # Whatever a break or an exception left behind.
         macos_ffi.release_all(_drain(stack))
 
+    rows_unread = sum(view.unread for view in lists.views)
     return (
         tuple(records),
         WalkStats(
             visited=visited,
-            truncated=truncated,
+            truncated=truncated or bool(rows_unread),
             depth_truncated=depth_truncated,
             saw_secure=saw_secure,
             time_truncated=time_truncated,
             saw_web_area=saw_web_area,
-            stop=walk_stop.reason(full=full, timed_out=time_truncated, capped=capped),
+            stop=walk_stop.reason(
+                full=full, timed_out=time_truncated, capped=capped, rows=bool(rows_unread)
+            ),
             pending=pending,
+            lists=tuple(view.rows for view in lists.views),
+            beside=tuple(view.beside(len(records)) for view in lists.views),
+            rows_unread=rows_unread,
         ),
         kept,
     )
@@ -1376,7 +1442,12 @@ def _unread(
     """
     macos_ffi.release_all(children)
     stack.append(entry)
-    return len(stack)
+    return _count(stack)
+
+
+def _count(stack: list) -> int:
+    """How many elements wait on *stack*."""
+    return sum(not isinstance(entry[0], walk_view_macos.Mark) for entry in stack)
 
 
 def _drain(stack: list) -> list:

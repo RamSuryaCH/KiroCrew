@@ -27,7 +27,7 @@ import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 
-from kiro_crew.computer_use import credential_fields, policy, tree_cut, walk_stop
+from kiro_crew.computer_use import credential_fields, policy, rows_beside, tree_cut, walk_stop
 from kiro_crew.computer_use.types import (
     CAPTURE_FAILED_NOTE,
     DEPTH_NOTE,
@@ -288,9 +288,14 @@ def cleaned(snap: Snapshot) -> Snapshot:
     rows = [("", "") if rec.secure else (rec.title, rec.value) for rec in snap.elements]
     ahead = (snap.app.name, snap.app.bundle_id, snap.window_title)
     searched = [tuple(map(credential_fields.ends, row)) for row in (ahead, *rows)]
-    heading, *texts, source_left, (selection,) = credential_fields.clean_rows(
-        [*searched, (source,), (picked,)]
+    around = rows_beside.Searched(searched[1:], snap.beside)
+    heading, *found, source_left, (selection,) = credential_fields.clean_rows(
+        [searched[0], *around.rows, (source,), (picked,)]
     )
+    found = around.clean(
+        lambda rows: credential_fields.clean_rows([searched[0], *rows, (source,)])[1:-1], found
+    )
+    texts = around.shown(found)
     if source != snap.selected_from or _lost(picked, [(source,)], [source_left]):
         # A part of a credential, or where in so long a text it lies is not known.
         selection = credential_fields.WITHHELD
@@ -307,6 +312,7 @@ def cleaned(snap: Snapshot) -> Snapshot:
             elements=tuple(elements),
             selected_text=_kept(selection) if snap.selected_text else "",
             selected_from="",
+            beside=(),
             heading=(name, bundle_id, window),
         )
     )
@@ -318,9 +324,16 @@ def cleaned(snap: Snapshot) -> Snapshot:
         if not rec.secure
     ]
     given = [row for row, rec in zip(searched[1:], snap.elements) if not rec.secure]
-    if _lost(picked, given, left):
+    selected, titled = _lost(picked, given, left), _lost(snap.window_title, given, left)
+    if snap.beside:
+        # A selection can reach into rows that are not shown, or that nobody read. The field
+        # it lies in is no proof: it can be one of those.
+        listed, hidden = around.rows, around.left(found, beside=True)
+        selected = selected or not _times(hidden, picked) or _lost(picked, listed, hidden)
+        titled = titled or _lost(snap.window_title, listed, around.left(found, beside=False))
+    if selected and picked.strip():
         shown = replace(shown, selected_text=credential_fields.WITHHELD)
-    if shown.heading is not None and _lost(snap.window_title, given, left):
+    if shown.heading is not None and titled:
         shown = replace(shown, heading=(*shown.heading[:2], credential_fields.WITHHELD))
     return shown
 

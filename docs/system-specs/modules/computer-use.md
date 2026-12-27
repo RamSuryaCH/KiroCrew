@@ -894,6 +894,36 @@ more. When it still finds something, each text goes through it alone, and is sho
 when that is what the policy leaves of it among the others too. So a match over several
 texts takes every one it touches.
 
+A row of a list beside another can say what that one holds: a header whose token stands in
+the row below, the ID an access key goes with. A macOS walk that reads only the rows in view of
+a list (`walk_view_macos`, below) so hands over the texts of the row before and after them, and
+of the list's last row, below which stands what follows the list (`Snapshot.beside`, not kept).
+`rows_beside.Searched` puts them where they stand, they are searched with the rest, and they are
+never shown. What was not read keeps more back:
+
+- The first row in view that says something is shown as `[not shown: the row beside it was not
+  read]` when the row above could not be read or says nothing. The last one is, for the row
+  below, and so is every row from the one on in which the walk stopped. A text says something
+  when it has a character that can be seen (`says_something`).
+- A key can start further up. So below unread rows a row is withheld with a word of base64
+  that has 20 characters or more, since some programs write short lines, and does not read as a
+  path, a name or a hash (`_reads_as_a_name`): without capitals, or with few capitals and digits. So is the row right before the END line of a
+  private key. Line number and text can be two fields: a row is taken as a whole. The look goes
+  on in what follows the list, where a key can go on. A key that is still open where rows were
+  not read ends there, so that what stands beside the list is not taken for it.
+- A row further away can name a value too: the machine of a `.netrc` entry, the ID that an AWS
+  secret key goes with. So where rows were not read, the view is searched again with such a row
+  in their place, and what any of the searches takes out is not shown (`Searched.clean`). With
+  an ID beside it any word of 40 characters counts as a key. Here nobody read an ID, so one
+  that reads as a path, a name or a hash is let through (of 20,000 random keys one does).
+- A selection is shown only when all of it stands in texts that are shown. The field it lies in
+  is no proof, since that can be one that was not listed.
+
+Such a rule of an installed credential policy is not known here. So every list is read whole
+while the policy does not say that each of its rules needs only one text
+(`rules_read_one_text`, [platform-context](platform-context.md),
+`policy.may_need_the_row_above`).
+
 A part of a credential can be selected alone, so the walk hands over the text the
 selection lies in as well (`Snapshot.selected_from`, not kept): the focused element's
 value on macOS, on Linux `READ_END` characters on each side. When that text, or the rows,
@@ -2843,6 +2873,45 @@ duplicated row is worse than a missing one, because the model would address two
 indices believing they are two different rows. `MAX_CHILDREN_PER_NODE` bounds the
 **merged** list, so three collections cannot together exceed what one was allowed to.
 
+**A list that is slow out of its view is read in view only** (`walk_view_macos.py`). An app can
+build a list row only when it is read: Notes, hidden, took 560 ms for a row out of view and 6 ms
+for one in view, so a walk in order spent all of `MAX_WALK_SECS` on the list and never reached
+the note beside it. No single attribute is the slow one; every text in such a row is. A list is
+read in one of two ways:
+
+- **Whole**, in order, as every other container. This is the default.
+- **In view only**, when the list says which rows are in view, as one unbroken part of it
+  (`AXVisibleRows`, or `AXVisibleChildren`), others are not, and those are slow (`_is_slow`): of
+  three rows out of view two took more than `SLOW_SECS` (0.05 s) and at least `SLOW_TIMES` (10)
+  times as long as one in view, each read to its end: a row of Notes itself answers in 0.2 ms, and
+  the texts in it take 150 ms. The row right beside the view is not looked at, since Notes builds
+  it ahead (8 ms, and 200 ms from the next one on), and one further out can be quick as well. The
+  row in view is looked at first, since the first read of an app that just woke up is slow for
+  any row.
+
+In view only, the walk lists the rows in view in order. It reads the texts of the row on each
+side of them and of the last row, which get no record and no index, and nothing of any other
+row. The places in the list come from the two arrays, with no read per row (`ax_visible_run`),
+so rows past `MAX_CHILDREN_PER_NODE` are found too. A look or a neighbour that times out ends no
+other read. The tree ends with how many rows are not shown, that they are out of view and not
+gone, and to scroll (`walk_stop.ROWS_NOTE`). It counts as truncated, so there is no screenshot,
+as after any walk that did not read the whole window.
+
+A header or the name of a column can say what a cell holds, and a control can stand in a column
+alone. So a list is read whole when it has a header, a named column, or any child that is neither
+a row nor a column without a name (`_has_only_rows`). It is, too, when the last row that says
+something is not known. The list of Notes has one column, with no name and no header.
+
+**The first read decides, and later walks follow it.** An index names the element at a place in
+the walk, and two walks that decided on their own could differ: the app is quick by then, or the
+list was scrolled. So `Snapshot.lists` has each such list (its place in the walk; a digest of
+its role, title and `AXIdentifier`; how many rows it had, which part was read, and a digest of the
+`AXIdentifier` of the first and the last of those), and the service keeps it on `walk_budget`. The
+lookup for an action and the two readings that typing compares read the same rows by their
+position, measure nothing and leave the neighbours out. Where anything of that differs, a row
+more or less included, the index names nothing and the action is refused as for any index that is
+not there. A fresh read decides anew.
+
 **A container's later children keep rows** (`SIBLING_ROWS_HELD`). The macOS walk is
 depth-first, so a window whose first child is a deep subtree (a long sidebar, a table)
 would spend the whole `max_tree_nodes` budget on it, leaving the toolbar buttons and
@@ -3673,7 +3742,8 @@ what lifts the cut first: a full node budget (`nodes`); the walk's `MAX_WALK_SEC
 time limit before the budget was full (`time`, with `Snapshot.walk_pending`, the
 branches of the tree it had not read: macOS stack entries, or Windows elements whose
 children it had not read); a child list at `MAX_CHILDREN_PER_NODE` (`children`); on
-Windows, a provider that did not list an element's children (`unread`); and on
+Windows, a provider that did not list an element's children (`unread`); on macOS, a list
+that was read in view only (`rows`, whose own note stands after that of any other cut); and on
 Windows the depth limit alone (`depth`, which `DEPTH_NOTE` already explains, so no
 truncation line is added). A full budget comes first because the rows shown end there
 even when the macOS walk's secure-field scan past it then runs out of time. A Windows
@@ -12247,6 +12317,8 @@ Pinned by `test_desktop_agent_drawing_items.py`, `test_desktop_agent_drawing_chi
 | `computer_use/credential_fields.py` | Takes credentials out of the texts of a tree or an app list, read whole and together, before any is cut |
 | `computer_use/render.py` | Tree/app-list rendering, `fingerprint`, secure placeholder |
 | `computer_use/index.py` | `SnapshotIndex`: TTL, cap, `resolve`, `end_turn`, the shared index's sweep of expired entries, drift message, and `ReadAgain`, the drift or stale refusal after which the window is read again |
+| `computer_use/walk_view_macos.py` | Which rows of a list the macOS walk reads: `Lists` (whole or in view only, or as an earlier walk decided), `View` (the rows and the texts beside them) |
+| `computer_use/rows_beside.py` | `Searched`: the rows of a tree searched for credentials with the rows beside each list's view, and what is kept back for what was not read, platform-free |
 | `computer_use/tree_cut.py` | Which records a tree over `TREE_RESPONSE_BUDGET` shows: `wanted` (their order), `shown_lines` (the rows, and a line for each gap), platform-free |
 | `computer_use/refresh_diff.py` | The changed-rows refresh behind `computer_use.refresh_diff`: `Shown` (the lines one session was shown of one window), `keep`, `refreshed`, the rules and the words (`REPLACED`, `ONLY_CHANGED`, `GONE_ROWS`), platform-free |
 | `computer_use/window_change.py` | Whether a mutating action closed the window it acted on or opened another one of its app, and the dialog that holds a window's input: `read`, `compare`, `with_opened`, `blocker`, `blocked_line`, `with_blocker`, the two calls `tools._run` makes (`held_notes`, `with_named`, which apply `policy.check_app`) and the words (`WINDOW_CLOSED`, `NEW_WINDOW`, `NOT_READ`, `BLOCKED_BY`), platform-free |

@@ -473,7 +473,9 @@ class ComputerUseService:
         # Stamp the budget this walk actually used, so the drift-verification
         # re-walk can reproduce the SAME tree rather than the config default. See
         # ``Snapshot.walk_budget`` and :meth:`verify_fingerprint`.
-        snap = render.cleaned(replace(snap, walk_budget=req))
+        # With how it read each list, for one that says.
+        walked = req if snap.lists is None else replace(req, lists=snap.lists)
+        snap = render.cleaned(replace(snap, walk_budget=walked))
         turn = active_turn()
         put = partial(self.index.put, snap, session_key=session_key, turn=turn)
         if turn:

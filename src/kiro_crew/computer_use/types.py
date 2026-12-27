@@ -381,6 +381,8 @@ AX_WINDOW = "AXWindow"
 # "you are looking through the wrong attribute".
 AX_ROWS = "AXRows"
 AX_VISIBLE_CHILDREN = "AXVisibleChildren"
+#: The rows of a table or an outline that are scrolled into view.
+AX_VISIBLE_ROWS = "AXVisibleRows"
 #: Child attributes read for every node, in the order they are merged. Duplicates
 #: across collections are dropped (a row is commonly in BOTH ``AXRows`` and
 #: ``AXVisibleChildren``), so the extra reads add coverage, never duplicate nodes.
@@ -1237,6 +1239,42 @@ class ElementRec:
 
 
 @dataclass(frozen=True)
+class ListRows:
+    """The part of one list that a macOS walk read (``walk_view_macos``)."""
+
+    #: How many lists the walk came to before this one, and what this one is known by.
+    at: int
+    who: str
+    #: The attribute that has the rows, and which of them, counted from 0.
+    name: str
+    start: int
+    stop: int
+    #: How many rows there were, and what the app calls the first and the last of these.
+    total: int
+    ends: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class RowsBeside:
+    """What stands around the listed rows of a :class:`ListRows`, to find credentials by."""
+
+    #: The index of the first record of each row, then the one after the last record.
+    starts: tuple[int, ...]
+    #: The texts of the row before and after them. Empty without such a row, ``None`` when it
+    #: was not read.
+    above: "tuple[str, ...] | None" = ()
+    below: "tuple[str, ...] | None" = ()
+    #: Whether rows that were not read stand further up, and further down.
+    unread_above: bool = False
+    unread_below: bool = False
+    #: The texts of the last row of the list that says something, where rows down to it were not
+    #: read: what follows the list stands right below it.
+    last: tuple[str, ...] = ()
+    #: Which of the rows the walk stopped in, from 0. ``None`` when it read them all.
+    cut: "int | None" = None
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """One accessibility walk of one application window, plus optional pixels.
 
@@ -1307,6 +1345,13 @@ class Snapshot:
     #: The whole walk of a ``narrowed`` snapshot: what tells two elements apart is read
     #: here. Only an index in ``elements`` can be named.
     walked: tuple[ElementRec, ...] = ()
+    #: macOS: the lists this walk read in part, for ``walk_budget``.
+    lists: "tuple[ListRows, ...] | None" = None
+    #: What stands around the rows of each list of which only the rows in view were
+    #: read. For ``render.cleaned``, and not kept.
+    beside: tuple[RowsBeside, ...] = ()
+    #: How many rows of those lists were not read.
+    rows_unread: int = 0
     #: The app's name, its bundle id and the window title as a reply shows them, once no
     #: credential is left in them, the rows and the selection (``render.cleaned``).
     heading: "tuple[str, str, str] | None" = None
@@ -1453,6 +1498,9 @@ class SnapshotRequest:
     want_image: bool = DEFAULT_ATTACH_SCREENSHOT
     image_max_px: int = DEFAULT_SCREENSHOT_MAX_PX
     image_quality: int = DEFAULT_SCREENSHOT_JPEG_QUALITY
+    #: macOS: the lists of which only a part is read, as an earlier walk of the window
+    #: decided. ``None`` for a walk that decides itself, which every fresh read is.
+    lists: "tuple[ListRows, ...] | None" = None
 
 
 @dataclass(frozen=True)
