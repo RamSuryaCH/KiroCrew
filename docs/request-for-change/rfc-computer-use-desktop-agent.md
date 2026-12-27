@@ -276,7 +276,7 @@ The check is lock-free, never raises, and answers "desktop" whenever it cannot t
 
 #### 8.1 Where it starts
 
-Realtime starts only from the person's own send: `POST /api/computer-use/desktop-agent/ask` with mode `realtime`, or `auto` when Auto picks Realtime. No agent turn, MCP tool, cron job or sub-agent can start a run.
+Realtime starts only from the person's own send: `POST /api/computer-use/desktop-agent/ask` with mode `realtime`, or `auto` when Auto picks Realtime. No agent turn, MCP tool, cron job or sub-agent can start a run. **As built:** a routine that the person asked for in the panel starts one, an agent run and never a Realtime one.
 
 Realtime is offered only when all of the following hold:
 
@@ -643,6 +643,7 @@ Exit criteria:
   - Stop.
 - **Plan mode is the operator's normal agent.** If the agent has shell access, it could capture the screen with a system tool. The switch governs the observations that Kiro Crew's `computer_*` tools return, not the agent's shell.
 - **Scheduled work escapes the desktop rules.** Work that the desktop agent schedules, such as a cron job, runs as its own session under the operator's normal settings, not under the desktop rules.
+- **As built:** a job that the desktop agent's chat makes either works in apps as a run of the desktop agent, in a chat of its own, which only the person's own request in the panel can make, or it is refused in apps. No card is shown for it, as the repository owner decided on 2026-12-26. Jobs made elsewhere are as before. [`computer-use.md`, "Routines"](../system-specs/modules/computer-use.md#the-desktop-agent-macos) owns the behaviour.
 - **Content protection.** It hides the panel from the person's own screen shares and recordings.
 - **Unrelated unresolved callers.** An `unresolved:` caller from another chat during a live desktop run gets the stricter desktop treatment.
 - **Synthetic input and the idle probe.** The per-type idle times ignored the driver's own AXPress and pid-posted key in the 2026-12-15 measurement. A macOS release that changes that would make runs pause on their own moves; the proof re-measures it, and takeover detection would then move to Phase 4.

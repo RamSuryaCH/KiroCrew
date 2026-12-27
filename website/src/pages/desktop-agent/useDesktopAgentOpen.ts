@@ -7,6 +7,7 @@ import { useEffect } from 'react'
 import { api } from '../../api/client'
 import { desktopAgentBridge } from '../../hooks/useDesktopAgent'
 import { listenDesktopAgentOpen, type DesktopAgentOpenRequest } from '../../hooks/useWebSocket'
+import { shellTookLive } from './useDesktopAgentPanel'
 
 /** Show *request* in the app: whether it showed, or null where this page is not the
  *  panel (a browser tab, or another window of the app) or the request is over, so there
@@ -15,6 +16,8 @@ async function openRequested(request: DesktopAgentOpenRequest): Promise<boolean 
   const bridge = desktopAgentBridge()
   const { id, route, expiresAt } = request
   if (!bridge || Date.now() >= expiresAt) return null
+  // The app holds the run from this report on, as before a request of the person's.
+  if (request.run) return shellTookLive(bridge, false)
   try {
     const shown = await bridge.openInApp?.({ id, route, expiresAt })
     return shown === null ? null : shown === true

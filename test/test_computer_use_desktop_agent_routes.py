@@ -540,8 +540,9 @@ async def test_a_stop_that_lands_while_the_ask_is_answered_wins(panel: _Panel) -
     assert panel.agent.hold.snapshot().state == hold_mod.RUN_RUNNING
 
 
-def test_only_an_ask_starts_a_run() -> None:
-    """Its words' own turn does (``desktop_run``), or an older panel's ask. A turn the chat page, a channel or an injected
+def test_only_an_ask_and_a_routine_start_a_run() -> None:
+    """Its words' own turn does (``desktop_run``), or an older panel's ask, or a scheduled routine
+    the person asked for in the panel. A turn the chat page, a channel or an injected
     event (a sub-agent's completion, a cron notification, an auto-nudge) runs on the
     desktop chat finds the hold idle, which refuses every mutating verb."""
     root = Path(mod.__file__).resolve().parents[2]
@@ -551,7 +552,10 @@ def test_only_an_ask_starts_a_run() -> None:
         for path in root.rglob("*.py")
         if "hold.start_run(" in path.read_text(encoding="utf-8").replace("get_hold()", "hold")
     )
-    assert starters == ["dashboard/handlers/computer_use_desktop_agent.py"]
+    assert starters == [
+        "dashboard/desktop_routine.py",
+        "dashboard/handlers/computer_use_desktop_agent.py",
+    ]
     source = Path(mod.__file__).read_text(encoding="utf-8")
     assert source.count("hold.start_run(") == 1
 
@@ -877,6 +881,7 @@ def test_the_request_entry_names_the_app_window_and_screen_mode() -> None:
         mod.DESKTOP_AGENT_SESSIONS_ROUTING,
         mod.DESKTOP_AGENT_DRAWING,
         mod.DESKTOP_AGENT_HELPERS,
+        mod.DESKTOP_AGENT_ROUTINES,
     ]
     assert "when the person asks" in lines[6] and "for no other answer" in lines[6]
 

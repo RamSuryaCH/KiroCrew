@@ -460,6 +460,10 @@ class CronJob:
     # the Bot's live Profile, so the job never runs above either. "" = no grant.
     owner_member_id: str = ""
     owner_approval_mode: str = ""
+    # What the desktop agent's chat made (``dashboard.desktop_routine``): "routine" works in
+    # apps as a run of its own, which the person asked for there, "made_here" may not.
+    # Written by that chat's ``cron_add`` only. "" = made elsewhere.
+    desktop_agent: str = ""
     last_posted_hash: str = ""  # hash of last result posted to Slack (dedup)
     consecutive_dupes: int = 0  # count of suppressed duplicate results
     last_posted_at: float = 0.0  # epoch when last Slack post was delivered (dedup reminder)

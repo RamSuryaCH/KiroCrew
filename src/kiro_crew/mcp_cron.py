@@ -1246,6 +1246,7 @@ def _call_tool_inner(name: str, args: dict[str, Any]) -> str:
                     auto_pause_after_failures=auto_pause_val,
                     alert_after_failures=alert_after_val,
                     person_owner=getattr(current_caller(), "person_tab", False),
+                    desktop_agent=getattr(current_caller(), "desktop_job", ""),
                     # A Bot's job keeps the Profile mode the Bot holds now, across a
                     # restart; each fire re-checks it against the live Profile.
                     owner_grant=_creator_grant(owner_key),
@@ -1298,6 +1299,8 @@ def _call_tool_inner(name: str, args: dict[str, Any]) -> str:
             new_chat_per_run=new_chat_per_run,
             one_shot=bool(at_ts) and not every and not cron_expr,
         )
+        if getattr(current_caller(), "desktop_job", "") == "routine":
+            delivery = ""  # it runs in a chat of its own: ``dashboard.desktop_routine`` says so
         return (
             f"Added job: {job.id} ({job.name}) [{sched_str}]. "
             f"Tell the user: scheduled for {sched_str}.{delivery}{caveats}"
@@ -1321,6 +1324,13 @@ def _call_tool_inner(name: str, args: dict[str, Any]) -> str:
         auto_err = _refuse_tool_auto_approval("cron_update", args)
         if auto_err:
             return auto_err
+        if getattr(svc.get_job(jid), "desktop_agent", "") == "routine":
+            # Only the person's own request makes one, so none is changed from elsewhere
+            # (``dashboard.desktop_routine``).
+            return (
+                "Error: a routine that works in apps is not changed. Remove it, and when the "
+                "person asks in the Ask Kiro Crew panel, add it again with works_in_apps true."
+            )
         prior_job = svc.get_job(jid) if args.get("agent") else None
         if prior_job is not None and not (
             prior_job.command or prior_job.script or prior_job.notify_only is True

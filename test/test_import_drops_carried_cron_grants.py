@@ -77,6 +77,12 @@ def test_an_imported_job_loses_the_person_tab_mark(tmp_path):
     assert not restored.get("person_owner_key")
 
 
+def test_an_imported_routine_loses_the_persons_yes_to_work_in_apps(tmp_path):
+    restored = _import(tmp_path, _message_job(desktop_agent="routine"))
+
+    assert not restored.get("desktop_agent")
+
+
 def test_an_imported_job_loses_its_own_auto_approval(tmp_path):
     restored = _import(tmp_path, _message_job(approval_mode="auto", owner_approval_mode="trust"))
 

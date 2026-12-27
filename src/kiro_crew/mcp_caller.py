@@ -605,6 +605,9 @@ class CallerContext:
     #: a shared backend from its own environment, so the per-session env token
     #: never reaches it. Never forwarded to a third-party backend.
     session_token: str = ""
+    #: What a ``cron_add`` of the desktop agent's chat makes (``CronJob.desktop_agent``).
+    #: Only the gateway's own route sets it.
+    desktop_job: str = ""
     #: Why gatewayd withheld ``session_token`` from a backend spawned under one
     #: of Kiro Crew's OWN server names (the ``_deny_control_plane`` reason:
     #: "spawned '/opt/local/bin/kirocrew' is not the spec's '…'"). Set only

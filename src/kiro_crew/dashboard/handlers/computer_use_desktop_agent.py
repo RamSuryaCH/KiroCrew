@@ -70,6 +70,7 @@ from typing import Any, Callable, Coroutine, Mapping
 from aiohttp import web
 
 from kiro_crew import platform_compat
+from kiro_crew.dashboard.desktop_routine import CHAT_PREFIX
 from kiro_crew.dashboard.handlers._shared import (
     read_bounded_json,
     require_owner_for_dashboard_caller,
@@ -130,7 +131,13 @@ DESKTOP_AGENT_DRAWING = (
 #: turn runs steers it, and the run goes on while a sub-agent works.
 DESKTOP_AGENT_HELPERS = (
     "When the person asks for a separate job while you work, or two parts of the job can be done "
-    "side by side in different apps, give it to a sub-agent and go on."
+    "side by side in different apps, give it to a sub-agent and go on. Start its task with one "
+    'plain sentence the person can read, such as "Read the open note in Notes", and no tool names.'
+)
+#: The request entry's line for work at a time (``dashboard.desktop_routine``).
+DESKTOP_AGENT_ROUTINES = (
+    "For work in their apps at a later time or again and again, call cron_add with "
+    "works_in_apps true, and tell them its name, its time, the app it works in and how to remove it."
 )
 #: The pending-context source the request entry is seated under.
 CONTEXT_SOURCE = "desktop agent"
@@ -298,13 +305,16 @@ class DesktopAgent:
 
     def current_slot(self) -> Any:
         """The current desktop chat: the one the last ask used, else the newest one."""
+        run = self.hold.snapshot()
+        if run.turn_open and (going := self.run_slot(run)) is not None:
+            return going  # also a routine's
         slots = getattr(self.state, "_slots", None) or {}
         named = slots.get(self.slot_name) if self.slot_name else None
         if named is not None and _is_desktop_slot(named):
             return named
         newest = None
         for slot in list(slots.values()):
-            if not _is_desktop_slot(slot):
+            if not _is_desktop_slot(slot) or str(slot.key).startswith(CHAT_PREFIX):
                 continue
             if newest is None or _created_at(slot) > _created_at(newest):
                 newest = slot
@@ -508,10 +518,16 @@ def _speak_replies() -> bool:
 
 def slot_origin_lookup(state: Any) -> Callable[[str], "str | None"]:
     """Session key -> its dashboard slot's origin (``""`` for none, ``None`` unknown)."""
-    from kiro_crew.dashboard.state import _normalize_slot_key
+    from kiro_crew.dashboard.state import SlotOrigin, _normalize_slot_key
 
     def lookup(session_key: str) -> "str | None":
         try:
+            if session_key.startswith("cron:"):
+                # A job this agent's chat made is no request of the person's: it is a
+                # desktop session of its own, which no run is ever for.
+                crons = getattr(state, "crons", None)
+                job = crons.get_job(session_key.split(":")[1]) if crons is not None else None
+                return SlotOrigin.DESKTOP_AGENT if getattr(job, "desktop_agent", "") else ""
             # ``dashboard:<slot>`` or the bare slot key: the shim may name either.
             # Another transport's key (``subagent:``, a channel) is not a slot.
             if not session_key.startswith(DASHBOARD_PREFIX) and ":" in session_key:
@@ -563,6 +579,7 @@ def bind_desktop_agent(app: web.Application, *, is_macos: Callable[[], bool] = _
         return
     agent = DesktopAgent(state, is_macos=is_macos)
     app[_AGENT_KEY] = agent
+    state._desktop_agent = agent
     identity.install_lookups(slot_origin=slot_origin_lookup(state), parent_of=parent_lookup(state))
     agent.hold.set_listener(agent.run_changed)
 
@@ -579,6 +596,12 @@ def bind_desktop_agent(app: web.Application, *, is_macos: Callable[[], bool] = _
 
     app.on_startup.append(_capture_loop)
     app.on_cleanup.append(_unbind)
+
+
+def bound_agent(state: Any) -> "DesktopAgent | None":
+    """*state*'s desktop agent, for work that has no request; ``None`` before it is bound."""
+    agent = getattr(state, "_desktop_agent", None)
+    return agent if isinstance(agent, DesktopAgent) else None
 
 
 def computer_use_turned_off() -> None:
@@ -794,13 +817,27 @@ async def api_desktop_agent_stop(request: web.Request) -> web.Response:
         if agent.stop is not None and not agent.stop.work.done():
             agent.stop.press_again()  # no ask is taken meanwhile: it is the same run's
         else:
-            agent.stop = desktop_run_end.RunStop(agent.state, run, agent.run_slot(run))
-            agent.stop.work.add_done_callback(agent.stop_is_over)
+            begin_stop(agent, run)
         await asyncio.wait({agent.stop.work}, timeout=desktop_run_end.STOP_WAIT_SECS)
     elif (slot := agent.current_slot()) is not None:
         await _stop_turn(agent.state, slot)
     _audit(request, OP_STOP, "ok")
     return web.json_response(await agent.payload())
+
+
+def begin_stop(agent: DesktopAgent, run: Any) -> None:
+    """End all that *run*, whose hold is stopped, started."""
+    from kiro_crew.dashboard import desktop_run_end
+
+    agent.stop = desktop_run_end.RunStop(agent.state, run, agent.run_slot(run))
+    agent.stop.work.add_done_callback(agent.stop_is_over)
+
+
+def stop_run(agent: DesktopAgent) -> None:
+    """Stop the run that goes on, with nobody at a button: a routine's time is over."""
+    from kiro_crew.computer_use.desktop_agent import hold
+
+    begin_stop(agent, agent.hold.stop(hold.REASON_PERSON, ending=True))
 
 
 async def api_desktop_agent_pause(request: web.Request) -> web.Response:
@@ -978,6 +1015,7 @@ def request_entry_text(front: "FrontApp | None", *, screenshots: bool) -> str:
         DESKTOP_AGENT_SESSIONS_ROUTING,
         DESKTOP_AGENT_DRAWING,
         DESKTOP_AGENT_HELPERS,
+        DESKTOP_AGENT_ROUTINES,
     ]
     return "\n".join(lines)
 

@@ -50,6 +50,22 @@ describe('useDesktopAgentOpen', () => {
     await waitFor(() => expect(api.desktopAgentOpened).toHaveBeenCalledWith('open-2', false))
   })
 
+  it('answers a routine that starts once the app took the report of a run, and opens nothing', async () => {
+    for (const took of [true, false]) {
+      vi.mocked(api.desktopAgentOpened).mockClear()
+      const openInApp = vi.fn()
+      const reportState = vi.fn().mockResolvedValue(took)
+      const w = window as unknown as { desktopAgentAPI?: unknown }
+      w.desktopAgentAPI = { openInApp, reportState }
+      const { unmount } = renderHook(() => useDesktopAgentOpen())
+      handleDesktopAgentOpenFrame({ id: 'run-1', run: true, expires_at: END })
+      await waitFor(() => expect(api.desktopAgentOpened).toHaveBeenCalledWith('run-1', took))
+      expect(reportState).toHaveBeenCalledWith({ live: true, listening: false, tray: 'rest' })
+      expect(openInApp).not.toHaveBeenCalled()
+      unmount()
+    }
+  })
+
   it('answers false where the app has no open on its bridge', async () => {
     installBridge()
     renderHook(() => useDesktopAgentOpen())

@@ -201,6 +201,17 @@ async def _init_cron(self: GatewayOrchestrator, *, arm: bool = True) -> None:
             job.set_run_result(redact(outcome))
             return outcome
 
+        # A routine the desktop agent's chat made works in apps as a run of that agent, in a
+        # chat of its own (``dashboard.desktop_routine``), after the same two gates.
+        from kiro_crew.dashboard import desktop_routine
+
+        if desktop_routine.is_routine(job):
+            if await _check_in_stops(job) or await _awaits_host_sign_in(job):
+                return None
+            outcome = redact(await desktop_routine.fire(self.dashboard_state, job))
+            job.set_run_result(outcome)
+            return outcome
+
         # A Crew API schedule runs as that API's own turn, for the caller it was made
         # for (``dashboard.crew_api_schedule_runs``), after the same gates as above.
         from kiro_crew.dashboard import crew_api_schedule_runs

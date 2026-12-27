@@ -388,7 +388,8 @@ def _sanitize_imported_crons(
 
     4. A grant the writing install recorded is removed from every job, message-only
        or not: a Bot's carried Profile grant (``owner_approval_mode``), a person-tab
-       mark (``person_owner_key``) and the job's own ``approval_mode``. A job that
+       mark (``person_owner_key``), the mark of a routine that works in apps
+       (``desktop_agent``) and the job's own ``approval_mode``. A job that
        arrives enabled would otherwise auto-approve its first fire here with an
        approval this install never gave. ``owner_member_id`` stays: it names who made
        the job and grants nothing by itself. A ``created_by`` that is a Slack user id
@@ -595,12 +596,13 @@ def _sanitize_cron_text(
             del job["env"]
             changed = True
         # Rule 4: grants this install never made stay out. A Bot's carried Profile
-        # grant (owner_approval_mode), a person-tab mark (person_owner_key) and the
-        # job's own approval_mode were recorded on the install that wrote the
+        # grant (owner_approval_mode), a person-tab mark (person_owner_key), the mark
+        # of a routine that works in apps (desktop_agent) and the job's own
+        # approval_mode were recorded on the install that wrote the
         # archive; kept, they let the job auto-approve or run its cron session here
         # without a check on this install. owner_member_id stays: it names who made
         # the job and grants nothing alone.
-        for field in ("owner_approval_mode", "person_owner_key", "approval_mode"):
+        for field in ("owner_approval_mode", "person_owner_key", "approval_mode", "desktop_agent"):
             if field in job:
                 del job[field]
                 changed = True

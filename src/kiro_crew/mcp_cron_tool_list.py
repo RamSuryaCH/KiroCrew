@@ -320,6 +320,13 @@ def _tool_catalog() -> list[dict[str, Any]]:
                         "notification and the History tab. Only applies to agent crons "
                         "(LLM jobs with a message); script/command crons never create a slot.",
                     },
+                    "works_in_apps": {
+                        "type": "boolean",
+                        "description": "Only from the desktop agent's own chat (Ask Kiro Crew): "
+                        "the job works in the person's apps on this Mac, as a request of "
+                        "theirs would. Only while you do the person's own request there. Takes only a name, "
+                        "a message and a time.",
+                    },
                     "strict_schedule": {
                         "type": "boolean",
                         "description": "When true, fire exactly on schedule with no jitter. "

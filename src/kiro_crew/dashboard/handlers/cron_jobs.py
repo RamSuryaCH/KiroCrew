@@ -370,6 +370,14 @@ async def api_cron_tools(request: web.Request) -> web.Response:
             _audit_app_cron(schedule_app, "cron.tools", "denied", APP_JOB_NEEDS_AGENT)
             return web.json_response({"result": f"Error: {APP_JOB_NEEDS_AGENT}"})
 
+    from kiro_crew.dashboard import desktop_routine
+    from kiro_crew.dashboard.desktop_agent_sessions import desktop_chat_of
+
+    if name == "cron_add" and arguments.get("works_in_apps") is True:
+        result = await desktop_routine.add(state, actual, arguments)
+        state.push_refresh("crons")
+        return web.json_response({"result": result})
+    from_desktop = name == "cron_add" and desktop_chat_of(state, actual) is not None
     presented_token = request.headers.get("X-Session-Token", "")
     # Read while the verified caller's tab is open; cron_add records the answer. A
     # Bot's helper that runs as that Bot records the Bot's thread as the owner, so
@@ -416,6 +424,7 @@ async def api_cron_tools(request: web.Request) -> web.Response:
                 session_token=token,
                 person_tab=caller_is_person_tab,
                 bot_thread_key=bot_thread,
+                desktop_job=desktop_routine.MADE_HERE if from_desktop else "",
             )
         )
         # The chat folder a cron_add/cron_update names is checked, held and its
@@ -468,6 +477,8 @@ async def api_cron_tools(request: web.Request) -> web.Response:
     # gateway's runs, so the runs of the jobs it reports removed end here.
     if crons is not None:
         await end_removed_runs(crons, request.get(mcp_cron.REMOVED_JOB_IDS, ()))
+    if from_desktop and not result.startswith("Error"):
+        result += desktop_routine.CANNOT_WORK_IN_APPS
     state.push_refresh("crons")
     return web.json_response({"result": result})
 

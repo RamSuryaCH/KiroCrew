@@ -1083,6 +1083,17 @@ Kiro Crew installs no second app for it: a release candidate of 0.17.0 also held
   waits. Reading the screen goes on while it is paused. If the panel closes or
   crashes during a run, Kiro Crew stops the run, and the menu bar's Stop stays until
   it has.
+- **Routines.** Ask for work at a time, such as "Every weekday at 9, open the dashboards and
+  write my summary in Notes." No extra card asks you: the agent makes it as it makes any
+  scheduled job, tells you its name, its time and the app it works in, and how to remove it.
+  Only your own request in the panel can make one. When it is due it runs in a chat of its own in the panel, with the same Stop and
+  pause as a request of yours. If a request of yours is going, it waits for up to 15 minutes. It
+  does not run while the Mac is locked or Kiro Crew is closed, and a time that was missed is not
+  made up for. The Schedules page lists it, says why it did not run, and is where you pause or
+  remove it; Stop ends one run and not the schedule. While a chat asks before each action, so
+  does its routine, and it waits for you: open the routine's chat to give it more. Other jobs
+  you ask the panel to schedule can not work in apps. Jobs you make elsewhere can, with nothing
+  on screen to stop them.
 - **The menu bar icon.** It shows what you should not miss: a small bell when the panel
   waits for your answer, a small microphone while it listens, and how a run ended that you did
   not look at yet, a small check for done or a small triangle for not done. Each badge has its own

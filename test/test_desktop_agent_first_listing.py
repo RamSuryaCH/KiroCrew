@@ -25,6 +25,7 @@ from session_helpers import (  # noqa: F401 -- the fixture is requested by name
 
 from kiro_crew import mcp_listing_gateway
 from kiro_crew.computer_use.desktop_agent import identity
+from kiro_crew.computer_use.desktop_agent.hold import Hold
 from kiro_crew.dashboard.handlers import computer_use_desktop_agent as cuda
 from kiro_crew.dashboard.handlers import sessions as sessions_mod
 from kiro_crew.mcp_listing_relay import LISTING_KEY, LISTING_PARAM
@@ -146,7 +147,7 @@ async def test_a_session_a_summon_started_ahead_lists_the_tools(
         "kiro_crew.dashboard.request_priority.owner_start_priority",
         lambda _request: StartPriority.FOREGROUND,
     )
-    agent = cuda.DesktopAgent(world.state, is_macos=lambda: True, hold=SimpleNamespace())
+    agent = cuda.DesktopAgent(world.state, is_macos=lambda: True, hold=Hold())
     slot = world.ask_route_slot()
     if reset:
         world.manager._session_map.set(f"dashboard:{slot.key}", "dropped-sid")
@@ -181,7 +182,7 @@ async def test_a_summon_starts_the_chat_again_after_an_unused_start_expired(
         "kiro_crew.dashboard.request_priority.owner_start_priority",
         lambda _request: StartPriority.FOREGROUND,
     )
-    agent = cuda.DesktopAgent(world.state, is_macos=lambda: True, hold=SimpleNamespace())
+    agent = cuda.DesktopAgent(world.state, is_macos=lambda: True, hold=Hold())
     slot = world.ask_route_slot()
     key = f"dashboard:{slot.key}"
     try:
@@ -222,7 +223,7 @@ async def test_a_summon_reads_no_session_file_on_the_loop(cfg, tmp_path, monkeyp
     monkeypatch.setattr(
         session_map, "_kiro_sessions_dir", lambda: looked.append("files") or tmp_path
     )
-    agent = cuda.DesktopAgent(world.state, is_macos=lambda: True, hold=SimpleNamespace())
+    agent = cuda.DesktopAgent(world.state, is_macos=lambda: True, hold=Hold())
     slot = world.ask_route_slot()
     # No label: a kiro-cli session, whose transcript files say whether it can be resumed.
     world.manager._session_map.set(f"dashboard:{slot.key}", "saved-sid")

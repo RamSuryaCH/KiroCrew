@@ -1348,7 +1348,8 @@ Stated plainly, because these are behaviour changes a reader will otherwise trip
 over:
 
 * **unattended surfaces** — cron, subagent, taskrunner, webhook, workflow and
-  channel sessions all drive the desktop. There is no `UNATTENDED_SURFACES` rule;
+  channel sessions all drive the desktop. There is no `UNATTENDED_SURFACES` rule. A job
+  the desktop agent's chat made is the exception ("Routines" below);
 * **terminals, password managers, System Settings and system auth dialogs** — all
   readable and drivable. The shipped denylist that covered them was incomplete by
   construction (an IDE's embedded terminal was never matched) and got in the
@@ -9623,6 +9624,38 @@ a second press (`escalate=False`). The answer waits `STOP_WAIT_SECS`; past it th
 Stop for, and every ask answers `desktop_agent_busy`. A second press joins the same work. The
 hold refuses all desktop acts from the first moment.
 
+**Routines** (`dashboard/desktop_routine.py`). A routine is a scheduled job that works in
+apps: `CronJob.desktop_agent` is `routine`. Only `cron_add` with `works_in_apps: true` makes
+one, with a name, a message and a time and nothing else, and only from the panel's own chat
+while its turn does the person's own request (`_persons_request`): the call's session is that
+chat's, the desktop run is running and is that chat's, and the turn is the owner's
+(`_turn_owner_sent`). So a sub-agent, a job, a routine itself, an app, another chat, and in the
+panel's chat a sub-agent's report or anyone else's words make none. **No card is shown for it**:
+the repository owner decided so on 2026-12-26. Whatever the chat's own permission mode asks for
+before `cron_add` stays (Normal asks, Trust and YOLO do not). The tool's answer has the agent
+say the routine's name, its time, the app it will work in and how to remove it.
+The job is stored at its very time (`strict_schedule`), `cron_update` refuses to change it,
+and an import does not carry the mark. Any other job such a chat makes carries `made_here`:
+its session, and a sub-agent's of it, reads as a desktop session that no run is ever for
+(`slot_origin_lookup`), so its acts in apps are refused, and `cron_add` says so. Jobs made
+elsewhere work in apps as before, with no panel and no pause.
+
+When a routine is due, the scheduler hands it over (`cron_fire._cron_callback`, after the
+fire-time governance gate and the host sign-in wait). It runs in a desktop agent chat of its
+own (`desktop-routine-<job id>`), as a run of the one hold, so Stop, the takeover pause, the
+sub-agents and the cards are those of an ask. That chat keeps its own
+permission mode; the job's `approval_mode` is not read. The person comes first: while a run
+goes on or is being stopped, or a desktop chat has a turn or waits for an ask's words, it
+waits, at most `WAIT_FOR_PERSON_SECS` (15 minutes). Then, in this order: the feature preview
+and Computer Use are on; the screen is not locked, and that could be read; the panel answered
+(`panel_takes_run`, the question and answer of `open_in_app` with `run: true`), which it does
+once the app took its report of a run, so Stop is on screen; and no Stop came since the job
+was due. Anything else ends it with one line in the job's history ("Not run: the Mac was
+locked"), and nothing is made up for later. While it goes on, the panel shows its chat, and
+words there steer it; afterwards the person's own chat is current again. The job's
+`timeout_secs` ends the run as a Stop does. The person's Stop ends the run and not the
+schedule, and counts as no failure.
+
 - **Step 1c of the chokepoint.** For a desktop caller a mutating tool
   (`MUTATING_TOOLS`) runs only while the run is `running` and the caller's root is
   the run's own session. A caller with an unattested key has no root, and is a
@@ -12345,6 +12378,7 @@ Pinned by `test_desktop_agent_drawing_items.py`, `test_desktop_agent_drawing_chi
 | `dashboard/handlers/computer_use_live.py` | The live stream's two owner-only routes, visibility and ack, and the hub's binding to the dashboard |
 | `dashboard/handlers/computer_use_desktop_agent.py` | The desktop agent panel's eight owner-only routes, its `State`, the identity lookups it installs and the state frame it pushes |
 | `dashboard/desktop_run_end.py` | When the desktop agent's run is over (its turn, its sub-agents, their reports), the watch that ends it where no turn does, and what the one Stop ends |
+| `dashboard/desktop_routine.py` | A scheduled job that works in apps: who may make one, and a run of it in a chat of its own |
 | `subagent_manager/spawn_tree.py` | One chat's whole spawn tree: what of it still has work, and a stop of all of it |
 | `dashboard/handlers/computer_use_settings_window.py` | The desktop agent's ninth route, System Settings' window frame for the permission guide, behind the same gate and the keystone |
 | `dashboard/desktop_agent_sessions.py` | The desktop agent chat's session tools: which chat they answer (`desktop_chat_of`, `with_desktop_tools`), the roster from the owner's sidebar less the rows they never read, the overview and what an open names |
