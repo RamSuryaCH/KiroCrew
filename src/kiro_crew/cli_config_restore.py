@@ -29,6 +29,7 @@ import sys
 from typing import NoReturn
 
 from kiro_crew import sandbox_launch_mark
+from kiro_crew.cli_config_values import _parse_value
 from kiro_crew.config import config_history, config_put_back, migration
 from kiro_crew.config.bot_loss import holdings
 from kiro_crew.config.config_history import Copy
@@ -98,7 +99,7 @@ def _named(documents: dict[Copy, dict], wanted: str) -> Copy | None:
     current = config_put_back.in_effect() if len(same) > 1 else None
     if current is not None and config_history.digest(current) == wanted:
         for copy in same:
-            if not config_put_back.same_template(documents[copy], current):
+            if not config_put_back.in_effect_as(documents[copy], current):
                 return copy
     return same[0] if same else None
 
@@ -114,7 +115,7 @@ def _ask(documents: dict[Copy, dict], *, every: bool) -> Copy | None:
             for copy in listed
             if current is not None
             and copy.digest == now_id
-            and config_put_back.same_template(documents[copy], current)
+            and config_put_back.in_effect_as(documents[copy], current)
         ),
         None,
     )
@@ -207,9 +208,12 @@ def _print_template_undo(brings: str | None, brought: str | None) -> None:
         else "Chats without a Bot no longer use the default Bot's template."
     )
     name = migration.DEFAULT_KIRO_TEMPLATE if brought is None else dispatch_kiro_agent(brought)
+    # `config set` reads true, false and numbers first, then JSON: a name such as 007 arrives
+    # as text only as a JSON string.
+    value = name if _parse_value(name) == name else json.dumps(name)
     # On Windows cmd takes only double quotes, in which PowerShell reads a few signs itself.
-    quoted = shlex.quote(name) if IS_POSIX or shlex.quote(name) == name else f'"{name}"'
-    if not name.isprintable() or not (IS_POSIX or re.fullmatch(r"[\w .+-]+", name)):
+    quoted = shlex.quote(value) if IS_POSIX or shlex.quote(value) == value else f'"{value}"'
+    if not name.isprintable() or not (IS_POSIX or re.fullmatch(r"[\w .+-]+", value)):
         # A name the terminal cannot show or take as typed is not put in a command to copy.
         print(f"{now} To undo this, set agent.default_agent back with `kirocrew config edit`.")
         return
