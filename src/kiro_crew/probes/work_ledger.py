@@ -49,7 +49,7 @@ import threading
 import time
 from collections import OrderedDict
 from datetime import datetime
-from typing import Callable
+from typing import Any, Callable
 
 from kiro_crew import irq, ledger_wake, work_ledger, work_preview
 from kiro_crew.probes import ledger_floor_check
@@ -195,6 +195,12 @@ class WorkLedgerProbe(irq.Probe):
         worker_background: ``session_key -> seconds since its harness last launched
             background work, or None``. Read only for the stall wake's text, never to
             decide whether it fires. Defaults to none.
+        budget: where the wake budget and the seen sets live: an object with
+            :mod:`kiro_crew.ledger_wake`'s ``already_woke``, ``within_rate_limit``,
+            ``note_wake``, ``delivered_seq`` and ``forget_items``. Defaults to that
+            module, the one budget every real watch shares. A reader that must not
+            spend it (the Event side's shadow, :mod:`kiro_crew.events.ledger_source`)
+            passes its own.
     """
 
     def __init__(
@@ -205,7 +211,9 @@ class WorkLedgerProbe(irq.Probe):
         worker_looping: Callable[[str], bool] | None = None,
         worker_loop_held: Callable[[str], bool] | None = None,
         worker_background: Callable[[str], float | None] | None = None,
+        budget: Any = None,
     ) -> None:
+        self._budget = ledger_wake if budget is None else budget
         self._worker_running = worker_running or _always_idle
         self._worker_background = worker_background
         self._worker_closed = worker_closed or _always_open
@@ -297,7 +305,7 @@ class WorkLedgerProbe(irq.Probe):
         # life rather than by the ledger's.
         closed = [item.item_id for item in items if item.is_terminal]
         if closed:
-            ledger_wake.forget_items(key, closed)
+            self._budget.forget_items(key, closed)
 
         if items and all_readable and len(closed) == len(items):
             # Every item closed. The conductor sends its final report in the turn
@@ -429,7 +437,7 @@ class WorkLedgerProbe(irq.Probe):
                 )
 
         if level != "ample" or any(
-            ledger_wake.already_woke(
+            self._budget.already_woke(
                 conductor_key, POSTURE_ITEM, f"{_POSTURE_KEY}:{other}", watcher=self._watcher
             )
             for other in ("tight", "critical")
@@ -498,7 +506,7 @@ class WorkLedgerProbe(irq.Probe):
                 # conductor's own decide between them. Only the newest report's
                 # reason is known (the item's), so it alone is checked against the
                 # cause last delivered: a new reason is news.
-                if index != newest_report or ledger_wake.already_woke(
+                if index != newest_report or self._budget.already_woke(
                     conductor_key,
                     item.item_id,
                     ledger_wake.cause_token(event.status, item.reason),
@@ -641,7 +649,7 @@ class WorkLedgerProbe(irq.Probe):
             return []
         newest = rows[0]["seq"]
         prefix = f"{_DELIVERABLE_KEY}:"
-        last = ledger_wake.delivered_seq(conductor_key, item.item_id, watcher=self._watcher)
+        last = self._budget.delivered_seq(conductor_key, item.item_id, watcher=self._watcher)
         if newest <= last:
             return []
         fresh = [row["seq"] for row in rows if row["seq"] > last]
@@ -710,17 +718,17 @@ class WorkLedgerProbe(irq.Probe):
         costing one extra wake. Refusing costs the conductor its event-driven wakes
         while the file cannot be written, and its plain timer still runs the goal.
         """
-        if ledger_wake.already_woke(conductor_key, item_id, token, watcher=self._watcher):
+        if self._budget.already_woke(conductor_key, item_id, token, watcher=self._watcher):
             return False
         if self._room <= 0:
             return False
-        if not ledger_wake.within_rate_limit(conductor_key, item_id):
+        if not self._budget.within_rate_limit(conductor_key, item_id):
             logger.debug(
                 "work-ledger probe: item %s is over its wake budget; folding forward",
                 item_id,
             )
             return False
-        if not ledger_wake.note_wake(
+        if not self._budget.note_wake(
             conductor_key,
             item_id,
             token=token,

@@ -753,6 +753,31 @@ def delivered_seq(conductor_key: str, item_id: str, *, watcher: str = "") -> int
     return _delivered(_read_rate(conductor_key).get(item_id), watcher)
 
 
+def charges_between(conductor_key: str, since: float, until: float) -> dict[str, list[str]]:
+    """Each item charged in ``(since, until]``, with one seen token per charge. Read-only.
+
+    For a reader that compares what woke a conductor with what would have
+    (:mod:`kiro_crew.events.ledger_source`). A charge's moment is not stored beside its
+    token, so the item's newest-written seen set is read in the same newest-first order
+    as its moments, one token per charge; ``cause:`` tokens are skipped, and a charge
+    with no token left reads as ``""``. A missing or damaged file answers ``{}``.
+    """
+    found: dict[str, list[str]] = {}
+    for item_id, entry in _read_rate(conductor_key).items():
+        recent = _wake_times(entry, since=since)
+        later = sum(1 for m in recent if m > until)
+        charged = len(recent) - later
+        if not charged or not isinstance(entry, dict):
+            continue
+        seen = entry.get("seen")
+        watcher = str(list(seen)[-1]) if isinstance(seen, dict) and seen else ""
+        tokens = [t for t in _seen_tokens(entry, watcher) if not t.startswith(CAUSE_KEY)]
+        # Newest first on both sides: skip the tokens of the charges after *until*.
+        mine = tokens[later : later + charged]
+        found[str(item_id)] = mine + [""] * (charged - len(mine))
+    return found
+
+
 def forget_items(conductor_key: str, item_ids: list[str]) -> bool:
     """Drop *item_ids*' budgets and seen sets; whether the file is as asked.
 

@@ -289,6 +289,9 @@ async def _shutdown(self: GatewayOrchestrator) -> None:
     # the cut closes. A cut made here is not the graceful bound, so the teardown
     # then runs inline under it.
     autonudge_shutdown_interrupted = False
+    from kiro_crew.dashboard import patrol_shadow
+
+    patrol_shadow.stop()
     if self.autonudge_svc:
         self._shutdown_step = "draining AutoNudge"
         drain_task = asyncio.create_task(

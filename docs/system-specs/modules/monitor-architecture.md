@@ -238,6 +238,31 @@ check. A missing or future stamp skips the check, so the floor delivers as it
 did without one. Report and stall
 wakes are untouched: they are `WAKE` verdicts and never reach the floor branch.
 
+**The patrol shadow** (`events/ledger_source.py`, step one of moving the patrol onto the
+Event service, #59689) works out the same wakes and records them beside the old
+patrol's, waking nobody. It is off unless the gateway runs with
+`KIROCREW_PATROL_SHADOW=1`; off, `dashboard/patrol_shadow.start` returns before it makes
+a file, a task, a thread or an observer. On, it ticks every
+`PATROL_INTERVAL_SECS` on one thread of its own, over every board that has a work-ledger
+loop, and keeps a board it holds when that loop stops or goes. Each tick runs the
+person-wait hold (`person_wait_fingerprint`), then `WorkLedgerProbe` with a budget of
+its own (`budget=`, the `ledger_wake` file format under a `patrol-shadow:` key, so it
+never spends or masks the old patrol's wakes), then the floor with
+`floor_facts`/`ledger_floor_check.decide` and the 2 h backstop on its own last wake. It
+starts a board where the old loop stands (`last_fire_ts`, `quiet_streak`, the delivered
+revision and fingerprint) and keeps its state in `events/patrol-shadow.db`, so a
+gateway restart resumes it. The old side is read, never written: an AutoNudge observer
+takes each `fired` loop and names the turn by the counters that moved (`wakes`,
+`floor_ticks`, `gate_fallbacks`) and, for a wake, by the items its own rate file charged
+since its previous turn (`ledger_wake.charges_between`); the loop table gives its state,
+and a change (`stopped:<reason>`, `held:approval`, `none`) is a `state:` row. Rows hold
+the time, the board, the side, the item and a reason word (`report:<status>`, `stale`,
+`deliverable`, `undelivered`, `recheck`, `posture`, `growth`, `all-closed`, `floor`,
+`backstop`, `fallback`, `other`), never message text, at most 20,000 rows and 30 days.
+`python -m kiro_crew.events.ledger_report` pairs the two sides read-only (same board,
+item and reason, at most one tick apart) and lists what only one side has, counting a
+wake while the old patrol was not active as `old side stopped`.
+
 Every full patrol turn of a `work-ledger` watch on a dashboard thread, wake or floor, carries the
 `[needs you]` list, under the cycle header (`ledger_attention.block_for`,
 inserted by `nudge_dashboard_fire._work_ledger_needs_you`): each open item that is `stale`
