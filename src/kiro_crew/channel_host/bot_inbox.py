@@ -285,6 +285,8 @@ class BotInbox:
                     ended.set()
                     return None
                 return False  # Not removed yet: tried again, with the reader's backoff.
+            # Rows a look set aside before a crash are put back first, or no claim sees them.
+            await batcher.restore(port, at)
             # The thread is opened only for a row that may wake it.
             first = await self._first_signed(port, at, thread.inbox)
             if first is None:

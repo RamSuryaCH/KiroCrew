@@ -252,6 +252,11 @@ class Batcher:
                 self._restored = not missed
                 return
 
+    async def restore(self, port: Port, address: str) -> None:
+        """Put back what an earlier look set aside, once: before anything else claims."""
+        if not self._restored:
+            await self._restore(port, address)
+
     async def _take(self, port: Port, address: str, row: Row) -> dict | None:
         """Put *row* back and lease it. None when another row came first: then that one is
         let go, and the look ends."""
@@ -382,8 +387,7 @@ class Batcher:
         should follow at once), False when the first one waits, None when none is ready."""
         if self._busy():
             return await self._wait_busy(port, address)
-        if not self._restored:
-            await self._restore(port, address)
+        await self.restore(port, address)
         held: dict[str, Row] = {}
         self._refused = {}
         refused: set[tuple[bool, bool]] = set()

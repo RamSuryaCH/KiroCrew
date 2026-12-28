@@ -329,3 +329,44 @@ def test_the_tools_offer_bot_as_a_target() -> None:
     assert subscribe["inputSchema"]["required"] == ["server", "event", "text"]
     listing = next(s for s in automation.schemas() if s["name"] == "list")
     assert listing["inputSchema"]["properties"]["to"]["enum"] == ["self", "bot"]
+
+
+@pytest.mark.asyncio
+async def test_rows_a_crash_left_set_aside_wake_the_bot_with_no_new_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.scheduling import wake_batch
+
+    monkeypatch.setattr(wake_rights, "_key", lambda label: b"k" * 32)
+    store = _store(tmp_path)
+    box = store.ensure(key=BOT)["address"]
+    row = {"id": "evs_1", "to": BOT, "source": {"server": "fake"}}
+    store.send(
+        address=box,
+        event=mcp_event_sink.signed_event(row, "occ", "[MCP event] x", {"eventId": "e"}, 1.0),
+    )
+    # A look set the row aside, and the gateway died before it put it back.
+    lease = store.claim(address=box)
+    store.park(delivery_id=lease["delivery_id"], lease=lease["lease"], reason=wake_batch.HELD)
+    started: list[str] = []
+
+    async def receive(orch: Any, name: str, key: str, audited: Any, message: Message, **kw: Any):
+        started.append(message.delivery_id)
+
+    async def decide(self: Any, thread: Any, *, open_thread: bool = False) -> str:
+        thread.tab, thread.member = "member-momo", "Momo"
+        return bot_inbox._WAKE
+
+    monkeypatch.setattr(inbox_worker, "_receive", receive)
+    monkeypatch.setattr(BotInbox, "_decide", decide)
+    monkeypatch.setattr(members, "read_dm_binding", lambda slug: None)
+    monkeypatch.setattr("kiro_crew.channel_host.boot.running_turn", lambda orch, key: None)
+    state = SimpleNamespace(get_slot=lambda key: None, conversation_log=None)
+    wakes = SimpleNamespace(_open=lambda: store, cron=None, reclaim=None)
+    handler = BotInbox(SimpleNamespace(dashboard_state=state), lambda: wakes)  # type: ignore[arg-type]
+    handler._news[BOT] = asyncio.Event()
+    # A fresh reader after the start: the row is put back and wakes the Bot once.
+    await asyncio.wait_for(handler._read(BOT, box), timeout=10)
+    assert started == ["evt_evs_1_occ"]
+    assert store.backlog()["inboxes"][0]["waiting"] == 0
+    assert store.backlog()["inboxes"][0]["parked"] == 0
