@@ -230,24 +230,37 @@ class _Dest:
     On POSIX the folder is opened once with ``O_NOFOLLOW`` and every name is
     created, removed and opened relative to that fd, so every call reaches the
     folder that was opened. On Windows (no ``dir_fd``) names are joined to the
-    path; neither the server nor a chat is sandboxed there.
+    path; neither the server nor a chat is sandboxed there. The spill folder itself
+    is *held* there: while it is open it cannot be renamed or deleted, and a new file
+    must really sit in it.
     """
 
-    def __init__(self, path: Path, fd: Optional[int]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        fd: Optional[int],
+        held: "platform_compat.PinnedDirectory | None" = None,
+    ) -> None:
         self.path = path
         self.fd = fd
+        self.held = held
 
     def _name(self, name: str) -> Any:
         return name if self.fd is not None else self.path / name
 
     def create(self, name: str) -> int:
+        if self.held is not None:
+            return self.held.create_file(name)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
         return os.open(self._name(name), flags, 0o600, dir_fd=self.fd)
 
     def unlink(self, name: str) -> None:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._name(name), dir_fd=self.fd)
+            if self.held is not None:
+                self.held.unlink(name)
+            else:
+                os.unlink(self._name(name), dir_fd=self.fd)
 
     def subfolder(self, name: str) -> "_Dest":
         os.mkdir(self._name(name), 0o700, dir_fd=self.fd)
@@ -273,6 +286,8 @@ class _Dest:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+        if self.held is not None:
+            self.held.close()
 
 
 def _open_spill_dir() -> _Dest:
@@ -280,8 +295,18 @@ def _open_spill_dir() -> _Dest:
     if _WINDOWS:
         if platform_compat.is_link_or_junction(directory):
             raise _Refused("the spill folder is a link")
-        platform_compat.make_owner_only_dir(directory)
-        return _Dest(directory, None)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(directory, 0o700)  # never looks behind a link put there meanwhile
+        try:
+            held = platform_compat.pinned_directory(directory, links_only=True)
+        except OSError as exc:
+            raise _Refused(f"the spill folder cannot be held ({exc.strerror})") from exc
+        try:
+            platform_compat.make_owner_only_dir(directory)
+        except BaseException:
+            held.close()
+            raise
+        return _Dest(directory, None, held)
     with contextlib.suppress(FileExistsError):
         os.mkdir(directory, 0o700)  # mkdir never follows a link at the name
     try:
