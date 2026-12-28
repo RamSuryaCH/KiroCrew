@@ -1970,4 +1970,5 @@ def test_a_nested_frame_is_judged_in_lowercase() -> None:
     # A frame bound from the submitted text keeps its case; the predicate reads lowercase.
     command = 'eval "T=\\`: \\"\'\\"; echo token\\`; kirocrew \\$T"'
     assert security.is_denied(command) is not None
-    assert security.is_denied(command.replace("kirocrew", "KiroCrew")) is not None
+    mixed = command.replace("kirocrew", "KiroCrew")  # brand-ok: CLI name in mixed case
+    assert security.is_denied(mixed) is not None
