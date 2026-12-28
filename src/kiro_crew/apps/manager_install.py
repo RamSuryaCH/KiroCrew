@@ -1018,6 +1018,15 @@ def update_app(
                 error_code=update_consent.NEEDS_CONSENT_CODE,
             )
 
+    # An update a person asked for names what works at once and waits for their yes.
+    # This is the check that binds; the earlier ones only ask before the app is stopped.
+    from kiro_crew.apps import update_ask
+
+    asks = update_ask.question(old_manifest, manifest)
+    if asks is not None:
+        return update_ask.waits(name, asks)
+    update_ask.audit_approved(name, old_manifest, manifest)
+
     # Carry every persisted field forward from ``existing``, overriding only
     # what the update changes. Keeping this metadata inside the file transaction
     # means any write failure restores the old tree and old metadata together.

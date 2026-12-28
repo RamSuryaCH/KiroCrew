@@ -19964,9 +19964,40 @@ same scope makes `update_app` refuse a source whose version is not newer than th
 installed one (`app_update_not_newer`), so an index row ahead of its source cannot
 downgrade an app, and makes `install_from_registry` refuse a registry entry that has
 turned self-managed (`resources: "app"`), whose registration would bypass
-`update_app`. The
-manual Update path is unchanged: there an added `api`/`events` entry is held back and
-an added `sessionApproval` disables the app until re-consent.
+`update_app`.
+
+**A pressed Update asks once for what works at once** (`apps/update_ask.py`; decision
+[2026-12-27](../../decisions/2026-12-27-an-app-update-that-asks-for-more-lists-it-and-asks-once.md)).
+There an added grant of a staged family (`STAGED_GRANT_FAMILIES`: `api`, `events`, `bots`
+and so on) is held back until the owner approves it on the app's page, and an added
+`sessionApproval` or `memberThreads` turns the app off until re-consent. Everything else
+`widened_permissions` and `widened_desktop` name (`chatLaunch`, `cron`, `spawn`, `mcpTools`,
+the `desktop` block and the rest of `test/fixtures/app_update_added.json`) works the moment
+the version lands, so the update is refused with 409, `code` `app_update_adds_permissions`,
+the new `version`, what is `added` (manifest fragments that hold only the new entries) and
+`consent`, a digest over the version and those entries. The same request with that digest
+as `permissionsConsent` goes through. Nothing stores it. It is compared with the manifest
+that is about to be registered, under the app's lifecycle lock: in `update_app` before any
+file moves, and for a self-managed app before `register_external_app`. So a version or an
+entry that changed in between asks again. A request without a digest is also asked earlier,
+before a build: on the prefetched manifest, and on the cloned one (a row with no pin can
+answer the prefetch from the installed checkout). One with a digest passes those two, since
+a build can still change the manifest and only one digest can be sent. A local folder is
+asked before the take-down. An installed manifest that cannot be read makes all of the
+new version's permissions new, an empty `mcpTools` (every tool) included. The scope is `update_ask.asking`, which the Update route and
+both store install routes enter for an installed app; an automatic update and an adoption
+never do.
+
+The app's page shows the list in the trust prompt's words (`AddedPermissions.tsx`) and
+sends the yes, for a store update and for Sync. When the repository needs trust as well,
+the `app_execution_denied` answer carries the same fields when the new manifest could be
+read first, the trust window lists them, and its one yes covers both. Otherwise the list
+comes after the trust, and a no there leaves the trust given. A row in Library or Discover opens that page, and Update All skips
+the app, names it and links its update. `kirocrew app update` lists it and asks
+(`cli_app_update.py`); `--approve-permissions` stands for the yes where nobody can type
+one, and a command inside the agent's sandbox is refused (the launch mark or
+`agent_confinement_evidence`). This keeps an agent from answering by habit; it is no fence,
+since with the sandbox off a command cannot be told from the person's own.
 
 `auto-app-updates.json` under the data home records, per app, the version last tried
 and its outcome (an app uninstalled while the check ran records nothing and posts

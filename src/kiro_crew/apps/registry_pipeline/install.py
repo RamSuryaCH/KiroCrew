@@ -811,6 +811,17 @@ async def install_from_registry(
 
     # detectInstalled, clone/build, dependency setup, and onInstall are all
     # executable third-party surfaces and share the same explicit admission.
+    # A pressed update that gains something at once asks here, before the clone. A row
+    # with no pin can answer from the installed checkout, so the cloned manifest is asked
+    # again before the build (``_clone_build_app``). The check that binds comes last, in
+    # ``update_app`` or before a self-managed app is registered below.
+    from kiro_crew.apps import update_ask
+
+    asks = (
+        await asyncio.to_thread(update_ask.installed_question, name, admission_manifest, early=True)
+        if admission_manifest is not None
+        else None
+    )
     execution_denied = app_execution_denied(
         name,
         action="registry_install",
@@ -828,7 +839,11 @@ async def install_from_registry(
             # any other install failure and the consent modal never opens.
             "code": "app_execution_denied",
             "log": "\n".join(log_lines),
+            # The trust window lists these too, so one yes covers both.
+            **(asks or {}),
         }
+    if asks is not None:
+        return {**update_ask.refusal(name, asks), "log": "\n".join(log_lines)}
 
     # Guard: check if already installed externally (e.g. user ran setup.sh manually)
     detect_cmd = entry.get("detectInstalled", "")
@@ -1604,6 +1619,13 @@ async def install_from_registry(
                 await _roll_back_refused()
                 outcome = {"ok": False, "name": name, "message": "", "error": version_refusal}
                 return outcome
+            asks = await asyncio.to_thread(
+                update_ask.installed_question, name, AppManifest.from_dict(manifest_data)
+            )
+            if asks is not None:
+                await _roll_back_refused()
+                outcome = {**update_ask.refusal(name, asks), "message": ""}
+                return outcome
             consent_refusal = await _clear_earlier_memory_consent(name)
             if consent_refusal:
                 log_lines.append(_refusal_line(verb, consent_refusal))
@@ -1830,6 +1852,8 @@ async def install_from_registry(
         }
         if not result.ok and result.error_code:
             outcome["code"] = result.error_code
+        if isinstance(result, update_ask.UpdateWaits):
+            outcome.update(result.asks)
         if result.notice:
             # e.g. ``session_approval_reconsent``: the app was left disabled on
             # purpose and the routes must neither start it nor report plain success.

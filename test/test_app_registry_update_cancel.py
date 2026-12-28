@@ -290,6 +290,34 @@ def test_source_and_record_agree_wherever_it_is_cancelled(world: _World, failing
     assert not apart, "(was installed, cancelled at, (source, record))"
 
 
+def test_permissions_a_build_adds_are_asked_before_a_self_managed_app_is_registered(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clone names nothing new, so the last look is the one that asks, once."""
+    from kiro_crew.apps import update_ask
+
+    world.starting_home(True)
+    built = registry._run_app_build
+
+    async def build(folder: Path, *args: Any, **kwargs: Any) -> dict:
+        path = Path(folder) / "app.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["permissions"] = {"cron": True}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return await built(folder, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "_run_app_build", build)
+    with update_ask.asking(None):
+        result, _waits = world.install()
+    assert result is not None and result["code"] == update_ask.ASK_CODE, result
+    assert result["added"] == {"permissions": {"cron": True}}
+    assert world.versions() == (_OLD, _OLD)
+    with update_ask.asking(result["consent"]):
+        result, _waits = world.install()
+    assert result is not None and result["ok"], result
+    assert world.versions() == (_NEW, _NEW)
+
+
 @pytest.mark.parametrize("failing", ["", "refused"], ids=["written", "refused"])
 def test_a_cancelled_update_waits_for_its_registration(
     world: _World, monkeypatch: pytest.MonkeyPatch, failing: str
