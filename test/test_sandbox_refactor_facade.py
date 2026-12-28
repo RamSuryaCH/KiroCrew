@@ -205,7 +205,8 @@ _MOVED: dict[str, tuple[str, ...]] = {
         _warn_unsealed_ceiling_parent_missing _warn_if_alias_backed _refuse_if_dangling_symlink
         _refuse_if_symlink_leaf _is_link_or_junction _refuse_linked_models_leaf
         require_real_model_path _require_real_dir_nofollow _require_real_file_nofollow
-        _publish_empty_ceiling _materialize_sealable_parent_dirs _note_established
+        _rename_into_place _publish_empty_ceiling _materialize_sealable_parent_dirs
+        _note_established
         _mint_gateway_id_before_seal _materialize_sealable_ceilings _warn_aliased_strict_leaves
         require_unaliased_cloud_config _delete_file_command require_unaliased_launch_state
         require_unaliased_model_file _resolved_kiro_mcp_registry_targets

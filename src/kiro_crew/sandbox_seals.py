@@ -897,10 +897,10 @@ def _materialize_kiro_mcp_registry() -> list[str]:
     link is read once with ``readlink`` and the referent comes from that value, so no
     link screen is followed by a second resolve of the same name.
 
-    Published through ``_publish_empty_ceiling`` (a 0o600 sibling temp, then ``os.link``),
+    Published through ``_publish_empty_ceiling`` (a 0o600 sibling temp, moved into place),
     so the name appears only once the whole document is in it: a full disk, a short write
     or a kill mid-write leaves no file rather than an empty one that every later spawn
-    would skip and every reader would call corrupt. ``os.link`` never overwrites and never
+    would skip and every reader would call corrupt. That move never overwrites and never
     follows the target name, so an existing file, or a link the person put there, is
     never touched.
 
@@ -1510,10 +1510,28 @@ def _require_real_file_nofollow(
         )
 
 
+def _rename_into_place(tmp: str, target: str) -> None:
+    """Move *tmp* to *target* in one step, or raise; never over an existing file."""
+    directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    tmp_dir, tmp_name = os.path.split(tmp)
+    target_dir, target_name = os.path.split(target)
+    tmp_fd = os.open(tmp_dir, directory)
+    try:
+        target_fd = os.open(target_dir, directory)
+        try:
+            platform_compat.rename_noreplace(
+                tmp_name, target_name, src_dir_fd=tmp_fd, dst_dir_fd=target_fd
+            )
+        finally:
+            os.close(target_fd)
+    finally:
+        os.close(tmp_fd)
+
+
 def _publish_empty_ceiling(
     target: str, parent: str, content: bytes = _EMPTY_CEILING_DOCUMENT
 ) -> bool:
-    """Write *content* (default: the empty document) to a sibling temp, then link it in.
+    """Write *content* (default: the empty document) to a temp, then move it into place.
 
     Two steps rather than ``open(target, O_CREAT | O_EXCL)`` followed by a write,
     because the one-step form publishes the NAME before the BYTES: a crash, a full
@@ -1521,10 +1539,17 @@ def _publish_empty_ceiling(
     zero length is not valid JSON — the reader would see corrupt where this function
     means absent. Here the target only ever appears once its content is complete.
 
-    ``os.link`` is the publish because it is the no-clobber one: unlike ``os.replace``
-    it fails with ``EEXIST`` instead of overwriting, so a racing spawn — or an operator
-    writing the real document in the same instant — keeps its file. That is also why
-    the ``os.path.exists`` pre-check upstream is an optimisation and not the guard.
+    The publish is the no-clobber rename: unlike ``os.replace`` it fails with ``EEXIST``
+    instead of overwriting, so a racing spawn — or an operator writing the real document
+    in the same instant — keeps its file. That is also why the ``os.path.exists``
+    pre-check upstream is an optimisation and not the guard.
+
+    A rename, because the file must never have two names. Spawns start together on a new
+    data home, and each one refuses or warns about a file with a second hard link: with
+    ``os.link`` and an unlink, a spawn that looked between the two took this function's
+    own temp for that second link. Where the rename is unavailable (NFS, SMB, FUSE, a
+    container that blocks the call), ``os.link`` is the publish: as exclusive, and with
+    that moment.
 
     ``mkstemp`` creates the temp file 0o600 before the first byte, so no separate
     lockdown call is needed (and none may be added: a lockdown applied after content
@@ -1553,7 +1578,13 @@ def _publish_empty_ceiling(
             view = view[written:]
         os.close(fd)
         fd = -1
-        os.link(tmp, target)
+        try:
+            _rename_into_place(tmp, target)
+            tmp = ""
+        except FileExistsError:
+            return False
+        except (OSError, NotImplementedError):
+            os.link(tmp, target)
         return True
     except OSError:
         return False

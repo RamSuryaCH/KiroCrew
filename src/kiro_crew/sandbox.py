@@ -605,6 +605,7 @@ if TYPE_CHECKING:  # the forwarded names, visible to type checkers and IDEs
         _refuse_if_symlink_leaf,
         _refuse_linked_models_leaf,
         _registry_chain_end,
+        _rename_into_place,
         _require_real_dir_nofollow,
         _require_real_file_nofollow,
         _resolved_kiro_hooks_targets,

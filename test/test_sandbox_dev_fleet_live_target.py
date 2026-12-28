@@ -25,6 +25,7 @@ process (``dashboard/handlers/gateway_cutover.py``, pinned by
 
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
@@ -33,7 +34,7 @@ import sys
 
 import pytest
 
-from kiro_crew import sandbox, sandbox_plan
+from kiro_crew import platform_compat, sandbox, sandbox_plan
 from kiro_crew.service import live_target
 
 _POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="POSIX launcher only")
@@ -290,6 +291,52 @@ class TestTheMaskGetsAMountTarget:
         target = sandbox._materialize_live_target_mask_target()
         assert target is not None
         assert os.stat(target).st_nlink == 1
+
+    @_POSIX_ONLY
+    @pytest.mark.skipif(
+        not platform_compat.RENAME_NOREPLACE_AVAILABLE, reason="no atomic no-replace rename"
+    )
+    def test_a_spawn_that_starts_during_the_publish_is_not_refused(self, crew_home, monkeypatch):
+        """On a new data home several spawns start together. One that looks at the pointer
+        the moment it appears must find one name, not the publisher's own temp as a second."""
+        others: list[str] = []
+
+        def _another_spawn_after(publish):
+            def _publish(*args, **kwargs):
+                publish(*args, **kwargs)
+                try:
+                    sandbox._materialize_live_target_mask_target()
+                    others.append("started")
+                except sandbox.SandboxCeilingUnsealable as exc:
+                    others.append(str(exc))
+
+            return _publish
+
+        monkeypatch.setattr(os, "link", _another_spawn_after(os.link))
+        monkeypatch.setattr(
+            platform_compat,
+            "rename_noreplace",
+            _another_spawn_after(platform_compat.rename_noreplace),
+        )
+
+        assert sandbox._materialize_live_target_mask_target() is not None
+        assert others == ["started"]
+
+    @_POSIX_ONLY
+    @pytest.mark.parametrize(
+        "refusal", [NotImplementedError("NFS"), PermissionError(errno.EPERM, "blocked call")]
+    )
+    def test_a_host_without_the_rename_still_publishes(self, crew_home, monkeypatch, refusal):
+        def _unavailable(*args, **kwargs):
+            raise refusal
+
+        monkeypatch.setattr(platform_compat, "rename_noreplace", _unavailable)
+
+        target = sandbox._materialize_live_target_mask_target()
+
+        assert target == str(crew_home / sandbox._LIVE_TARGET_LEAF)
+        assert os.stat(target).st_nlink == 1
+        assert list((crew_home / sandbox._LIVE_TARGET_STAGING_LEAF).iterdir()) == []
 
     def test_a_pre_existing_pointer_with_a_second_hard_link_refuses_the_spawn(
         self, crew_home
