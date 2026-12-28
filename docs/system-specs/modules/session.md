@@ -6290,6 +6290,25 @@ so absence clears it.
   credits `_queue_persisted_sig`, so queue drift alone does not re-run the save on
   every tick.
 
+- **A closing chat starts nothing from its queue.** `_start_next_queued_turn`
+  returns without a dequeue while `slot.is_closing`, on entry and again just before
+  the dequeue, because a close can begin during the drain's own reads. The turn a
+  close cuts off therefore writes no row for the next message and starts no turn for
+  it: the archive save carries the entry in `queued_prompts`, and a reopen shows it
+  waiting under the same rule as a gateway restart. That save keeps no cron result,
+  webhook message or app message, so each one still queued goes to the bell with its
+  text (`slot_close_handoff._notify_unsaved_messages`). The close that popped the slot
+  calls it last, on every exit, so a hand-over to a chat recreated under the same key
+  rings too; it rings nothing when the slot went back into the table or its session was
+  permanently deleted, and a private chat's note is marked `restricted`. An armed
+  sub-agent summary does not start in a closing chat either. A close that fails and
+  puts the slot back calls `slot_close_handoff._reopen_after_failed_close`, which lifts
+  the fence, asks for a held summary again, and, once the cancelled turn has ended,
+  runs the ordinary parked-queue drain.
+  A permanent delete raises the same fence when it pops the slot, so the turn it
+  cancels cannot start a queued message that would write the deleted transcript again.
+  Pinned by `test/test_close_keeps_the_queue.py`.
+
 - **Run now dispatches an idle queued card; it does not cancel child work.**
   `POST /api/chat/slots/{slot}/interrupt` keeps its stop-and-preserve behavior
   while the parent turn is running. When the parent is idle, the endpoint
