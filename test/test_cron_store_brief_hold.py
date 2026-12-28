@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
+import test_secrets_usage as secrets_usage_test
+from test_secrets_usage import home  # noqa: F401 -- the vault home fixture, by name
 from windows_sim import atomic_write_retries_as_on_windows, read_sharing_violation
 
 from kiro_crew import cron, platform_compat
@@ -114,6 +116,149 @@ def test_a_new_hold_on_the_read_after_a_hold_ends_keeps_waiting(tmp_path: Path) 
     assert probe == []
     assert clock.sleeps == (_FILE_LOCK_POLL_SECS,) * 2
     assert _names_on_disk(tmp_path) == ["second", "seed"]
+
+
+def test_a_reader_after_a_long_hold_refuses_as_held_not_from_the_cache(tmp_path: Path) -> None:
+    from kiro_crew.dashboard.handlers.cron_shared import _cron_unreadable_response
+
+    service = _service(tmp_path)
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+        with pytest.raises(CronStoreUnreadable) as held:
+            service.raise_if_store_unreadable()
+
+    assert isinstance(held.value, CronStoreBusy)
+    assert isinstance(held.value, CronStoreUnreadable)
+    assert "retry" in str(held.value) and "aside" not in str(held.value)
+    # The Schedule list's refusal: a 409, not a 500 from an uncaught busy error.
+    assert _cron_unreadable_response(held.value).status == 409
+    asyncio.run(service.list_jobs_async(include_disabled=True))
+    service.raise_if_store_unreadable()
+
+
+def test_readers_refuse_the_cache_while_a_held_read_is_still_waiting(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    seen: list[bool] = []
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=3):
+        stand_in = store_sync.platform_compat
+        real_probe = stand_in.file_held_open_elsewhere
+
+        def probe(path: Path) -> bool:
+            seen.append(service._read_held)
+            return real_probe(path)
+
+        stand_in.file_held_open_elsewhere = probe
+        escaped = _add_second(service)
+
+    assert escaped is None, repr(escaped)
+    assert seen == [False, True, True]
+    assert service._read_held is False
+
+
+def test_a_hold_that_spans_the_start_up_load_answers_busy_not_move_aside(tmp_path: Path) -> None:
+    _service(tmp_path)
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        service = CronService(base_dir=tmp_path)
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+        with pytest.raises(CronStoreUnreadable) as held:
+            service.raise_if_store_unreadable()
+
+    assert isinstance(held.value, CronStoreBusy), repr(held.value)
+    assert "aside" not in str(held.value)
+
+
+def test_a_load_after_the_hold_ends_clears_the_held_refusal(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+    service._load()  # start() reloads the store this way
+
+    service.raise_if_store_unreadable()
+
+
+def test_a_job_note_is_not_settled_from_the_cache_after_a_long_hold(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from kiro_crew.dashboard import inbox_settle
+
+    service = _service(tmp_path)
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+    # A job another process may have added since the cache's last good read.
+    note = {"job_id": "added-elsewhere", inbox_settle.JOB_WAITS_FIELD: inbox_settle.JOB_WAITS_RUN}
+
+    assert inbox_settle._job_went_on(SimpleNamespace(crons=service), note) is False
+    # A cached job's own fields are no better: another process may have paused it.
+    [seed] = service.list_jobs(True)
+    resume = {"job_id": seed.id, inbox_settle.JOB_WAITS_FIELD: inbox_settle.JOB_WAITS_RESUME}
+    assert inbox_settle._job_went_on(SimpleNamespace(crons=service), resume) is False
+
+
+def test_a_resume_note_is_not_settled_from_a_cached_job_while_the_store_is_latched(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from kiro_crew.dashboard import inbox_settle
+
+    service = _service(tmp_path)
+    [seed] = service.list_jobs(True)
+    with _hold(windows=False, held=False), read_sharing_violation(match=_STORE, times=10**6):
+        service._sync()
+    assert service._load_failed is True
+    resume = {"job_id": seed.id, inbox_settle.JOB_WAITS_FIELD: inbox_settle.JOB_WAITS_RESUME}
+
+    assert inbox_settle._job_went_on(SimpleNamespace(crons=service), resume) is False
+
+
+def test_the_held_refusal_lasts_until_the_reload_puts_its_jobs_in_place(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+    CronService(base_dir=tmp_path).add_job(name="elsewhere", message="hello", every_secs=3600)
+    seen_before_install: list[bool] = []
+    real_apply = service._apply_held_run_records_to
+
+    def apply_then_install(jobs: Any) -> None:
+        seen_before_install.append(service._read_held)
+        real_apply(jobs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(service, "_apply_held_run_records_to", apply_then_install)
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+
+    assert seen_before_install == [True]
+    service.raise_if_store_unreadable()
+    assert sorted(job.name for job in service.list_jobs(True)) == ["elsewhere", "seed"]
+
+
+def test_a_store_removed_after_a_long_hold_is_not_written_back_from_the_cache(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path)
+    [seed] = service.list_jobs(True)
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        asyncio.run(service.list_jobs_async(include_disabled=True))
+    service._path.unlink()
+
+    assert service.update_job(seed.id, name="renamed") is None
+    assert not service._path.exists()
+
+
+@pytest.mark.asyncio
+async def test_the_secrets_scan_during_a_long_hold_marks_cron_jobs_incomplete(
+    tmp_path: Path, home: Path  # noqa: F811 -- the imported fixture
+) -> None:
+    # An incomplete cron_job scan is what keeps the Secrets pane from offering to
+    # delete an item a schedule saved since the cache may still use.
+    service = _service(tmp_path / "crew")
+    with _hold(windows=True, held=True), read_sharing_violation(match=_STORE, times=10**6):
+        status, data = await secrets_usage_test._get(
+            secrets_usage_test._app(service), home, secrets_usage_test._config()
+        )
+
+    assert status == 200
+    assert "cron_job" in data["incomplete"]
 
 
 @pytest.mark.parametrize("windows, held", [(False, True), (True, False)])

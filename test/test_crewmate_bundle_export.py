@@ -35,7 +35,7 @@ from kiro_crew.config.loader import (
 )
 from kiro_crew.config.loader_locations import workspace_dir_from_entry
 from kiro_crew.crewmate_bundle import crewmate_import_params, read_crewmate_file
-from kiro_crew.cron import CronJob, CronSchedule, CronStoreUnreadable
+from kiro_crew.cron import CronJob, CronSchedule, CronStoreBusy, CronStoreUnreadable
 from kiro_crew.dashboard.handlers import member_export
 from kiro_crew.dashboard.handlers import usage as usage_mod
 from kiro_crew.portability_archive import EXPORT_EXCLUDE
@@ -1087,11 +1087,26 @@ async def _auth(request: web.Request, handler):
 
 
 class _Crons:
-    def __init__(self, jobs: list[CronJob], unreadable: bool = False) -> None:
+    """``CronService``'s reads: an unreadable store lists nothing, a busy one its cache.
+
+    A strict read refuses either, as ``_synced_snapshot`` does.
+    """
+
+    def __init__(self, jobs: list[CronJob], unreadable: bool = False, busy: bool = False) -> None:
         self.jobs = jobs
         self.unreadable = unreadable
+        self.busy = busy
 
-    async def list_jobs_async(self, include_disabled: bool = False) -> list[CronJob]:
+    async def list_jobs_async(
+        self, include_disabled: bool = False, *, strict: bool = False
+    ) -> list[CronJob]:
+        if strict and self.unreadable:
+            raise CronStoreUnreadable("the last load could not read crons.json")
+        if strict and self.busy:
+            raise CronStoreBusy("cron store held open by another program")
+        if self.busy:
+            # A non-strict read of a held store waits out the read retry under the lock.
+            raise AssertionError("an export that carries no schedule waited on the store")
         return [] if self.unreadable else list(self.jobs)
 
     def raise_if_store_unreadable(self) -> None:
@@ -1102,8 +1117,8 @@ class _Crons:
 class _State:
     owner_id = ""
 
-    def __init__(self, jobs: list[CronJob], unreadable: bool = False) -> None:
-        self.crons = _Crons(jobs, unreadable)
+    def __init__(self, jobs: list[CronJob], unreadable: bool = False, busy: bool = False) -> None:
+        self.crons = _Crons(jobs, unreadable, busy)
 
 
 @pytest.fixture
@@ -1149,10 +1164,11 @@ def _call(
     who: str,
     jobs: list[CronJob] | None = None,
     unreadable: bool = False,
+    busy: bool = False,
 ):
     async def main():
         app = web.Application(middlewares=[_auth])
-        app["state"] = _State(jobs or [], unreadable)
+        app["state"] = _State(jobs or [], unreadable, busy)
         app.router.add_post("/api/members/{slug}/export", member_export.api_member_export)
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -1181,6 +1197,23 @@ def test_an_unreadable_cron_store_refuses_an_export_that_carries_crons(seeded: s
     assert b"record_unreadable" in body
     status, _h, body = _call(
         seeded, {"member": MEMBER, "preview": True, "crons": False}, "owner", unreadable=True
+    )
+    assert status == 200, body
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_a_busy_cron_store_refuses_an_export_that_carries_crons(seeded: str, preview: bool) -> None:
+    # A busy read falls back to the cache, which can lack a schedule saved since.
+    status, _h, body = _call(seeded, {"member": MEMBER, "preview": preview}, "owner", busy=True)
+    # Not 409: the view takes a 409 on the file for a changed plan and re-reads it.
+    assert status == 503, body
+    assert json.loads(body) == {
+        "error": "cron store busy, please retry",
+        "retryable": True,
+        "code": "cron_store_busy",
+    }
+    status, _h, body = _call(
+        seeded, {"member": MEMBER, "preview": preview, "crons": False}, "owner", busy=True
     )
     assert status == 200, body
 

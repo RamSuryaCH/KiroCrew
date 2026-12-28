@@ -13,7 +13,7 @@ it on each call (``seams``).
 
 Instance fields written: ``_announced_pauses``, ``_auto_pause_alert``, ``_jobs``,
 ``_last_digest``, ``_last_mtime``, ``_last_mtime_ns``, ``_last_size``,
-``_load_failed``, ``_path``, ``_path_writable``, ``_vouch_recheck_owed``.
+``_load_failed``, ``_path``, ``_path_writable``, ``_read_held``, ``_vouch_recheck_owed``.
 
 Instance fields read: ``_dir``, ``_held_run_records_guard``, ``_loop``,
 ``_push_refresh``, ``_running``.
@@ -48,6 +48,7 @@ from kiro_crew.cron_service.store import (
     _FILE_LOCK_TIMEOUT_SECS,
     _STORE_VERSION,
     CronStoreBusy,
+    CronStoreHeld,
     CronStoreUnreadable,
     StoreDocument,
     cron_store_lock,
@@ -356,15 +357,21 @@ def _sync(self: CronService) -> None:
         # list and forget the store document (its kept records and newer-build
         # keys) only when the latch was set: they came from the store that was
         # moved aside, and writing them back could resurrect an external removal.
-        # The fingerprint was already reset by that failed load.
-        if self._load_failed:
+        # The fingerprint was already reset by that failed load. A read a hold
+        # refused set no latch but kept the cache it could not confirm: the same.
+        if self._read_held:
+            self._reset_fingerprint()
+        if self._load_failed or self._read_held:
             self._jobs = []
             self._forget_store_document()
         self._load_failed = False
+        self._read_held = False
         return
     try:
-        raw = _read_store_bytes(self._path)
+        raw = _read_store_bytes(self)
     except CronStoreBusy:
+        # Not the latch: the store is healthy. _read_held, set at the first hold
+        # seen, makes raise_if_store_unreadable refuse until a read gets the bytes.
         raise
     except OSError:
         # Latch, as _load's failure paths do, so _save() will not overwrite a
@@ -374,8 +381,12 @@ def _sync(self: CronService) -> None:
         # clears once the store is healthy again.
         self._reset_fingerprint()
         self._load_failed = True
+        self._read_held = False
         return
-    if _fingerprint(self._dir, seams.store_digest(raw)) != self._last_digest:
+    if _fingerprint(self._dir, seams.store_digest(raw)) == self._last_digest:
+        # The cache is what the store holds, so a held read missed nothing.
+        self._read_held = False
+    else:
         logger.info("Cron file changed externally, reloading")
         self._load(_preread=raw)
         # Another process wrote the store (`kirocrew cron add`, pause, update,
@@ -400,7 +411,7 @@ def _sync(self: CronService) -> None:
                     pass  # the loop closed between the check and the hand-off
 
 
-def _read_store_bytes(path: Path) -> bytes:
+def _read_store_bytes(service: CronService) -> bytes:
     """Read the store, waiting while another Windows program holds it open (GH-58955).
 
     On Windows a backup, sync or scan program that holds ``crons.json`` without read
@@ -412,11 +423,13 @@ def _read_store_bytes(path: Path) -> bytes:
     as before. A hold that ended before the probe gets one more read at once, as
     :func:`_enter_lock_file` does; a refusal of that read is probed again, so a new
     hold keeps waiting under the same deadline and a second refusal with no hold seen
-    raises.
+    raises. The first hold seen sets ``_read_held``, so a reader on another thread
+    refuses the cache while this read waits, not only once it has given up.
     """
     from kiro_crew import cron as seams  # the facade holds the patched names; it imports us
     from kiro_crew.atomic_write import on_event_loop
 
+    path = service._path
     deadline = seams.time.monotonic() + _FILE_LOCK_TIMEOUT_SECS
     rereading = False
     while True:
@@ -433,6 +446,7 @@ def _read_store_bytes(path: Path) -> bytes:
                 rereading = True
                 continue
             rereading = False
+            service._read_held = True
             if seams.time.monotonic() >= deadline:
                 logger.warning(
                     "Cron store %s is still held open by another program after %gs",
@@ -494,7 +508,10 @@ def _load(self: CronService, _preread: bytes | None = None) -> None:
     Clears :attr:`_load_failed` on entry and sets it again only on the paths
     that could not read the store, so a load that DOES resolve — including
     a missing file and an honestly empty one — leaves the store writable,
-    and a store repaired between two loads heals itself.
+    and a store repaired between two loads heals itself. Clears
+    :attr:`_read_held` once it has put its jobs in place or set the latch: this
+    read, not the earlier held one, is the latest, and no reader sees the old
+    jobs unflagged meanwhile.
     """
     from kiro_crew import cron as seams  # the facade holds the patched names; it imports us
 
@@ -504,6 +521,7 @@ def _load(self: CronService, _preread: bytes | None = None) -> None:
     self._forget_store_document()
     if not self._path.exists():
         self._jobs = []
+        self._read_held = False
         self._reset_fingerprint()
         # A store written later starts from a recorded empty vouch (auto_vouch).
         ensure_baseline(self._dir)
@@ -519,6 +537,7 @@ def _load(self: CronService, _preread: bytes | None = None) -> None:
             self._jobs = []
             self._reset_fingerprint()
             self._load_failed = True
+            self._read_held = False
             return
         settled = not document.predates_local_default or _keep_unzoned_jobs_on_utc(
             document.jobs, document.extra, document.skipped
@@ -554,6 +573,7 @@ def _load(self: CronService, _preread: bytes | None = None) -> None:
         with self._held_run_records_guard:
             self._apply_held_run_records_to(document.jobs)
             self._jobs = document.jobs
+        self._read_held = False
         self._announced_pauses = disk_pauses
         self._keep_store_document(document)
         if not settled:
@@ -568,6 +588,7 @@ def _load(self: CronService, _preread: bytes | None = None) -> None:
         self._jobs = []
         self._reset_fingerprint()
         self._load_failed = True
+        self._read_held = False
 
     # Restore timers for active jobs loaded from disk
     if self._running:
@@ -600,7 +621,13 @@ def raise_if_store_unreadable(self: CronService) -> None:
 
     Reads only the latch, so it is safe on the loop. Call it AFTER a
     :meth:`list_jobs_async`, which refreshes the latch, or it is one poll stale.
+    RAISES :exc:`CronStoreHeld` (busy and unreadable alike) from the first hold a
+    read sees until a read confirms the cache or a load installs its jobs, so the
+    cache is refused meanwhile; it says to retry, never to move the store aside.
     """
+    if self._read_held:
+        # The latest read saw the hold, even when a load before it set the latch.
+        raise CronStoreHeld("cron store busy, please retry: another program is holding it open")
     if self._load_failed:
         raise self._unreadable_error()
 
