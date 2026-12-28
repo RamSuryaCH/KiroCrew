@@ -21,7 +21,7 @@ from kiro_crew.events.ledger_source import (
     Liveness,
     OldFire,
     OldPatrol,
-    ShadowBudget,
+    identity,
     reason_of,
 )
 
@@ -106,7 +106,7 @@ def test_the_shadow_never_spends_or_masks_the_old_patrols_wake(tmp_path):
     shadow = _shadow(tmp_path, clock, running=lambda _k: True)
     assert len(_ticks(shadow, clock, 2)) == 1
     assert not lw._rate_path(CONDUCTOR).exists(), "the old patrol's rate file is not written"
-    assert lw._rate_path(ShadowBudget.key(CONDUCTOR)).exists()
+    assert lw._rate_path(identity(CONDUCTOR)).exists()
     assert len(_real_probe_wakes()) == 1, "the old patrol still wakes on the same report"
 
 
@@ -161,30 +161,117 @@ def test_an_old_patrol_that_stops_is_recorded_and_the_shadow_goes_on(tmp_path):
     assert result.only_shadow == [] and result.only_old == []
 
 
-def test_an_old_turn_is_named_by_the_items_its_own_rate_file_charged(tmp_path):
+def test_an_old_turn_is_named_by_the_charges_its_probe_landed(tmp_path):
     item_id = _item()
     work_ledger.apply_worker_report(CONDUCTOR, item_id, status="question", summary="which?")
     event_id = work_ledger.read_events(CONDUCTOR, item_id)[-1].id
-    assert lw.note_wake(CONDUCTOR, item_id, token=event_id, watcher="loop-1", now=T0 + 10)
     shadow = _shadow(tmp_path, _Clock())
+    remove = lw.observe_charges(shadow.note_old_charge)
+    try:
+        assert lw.note_wake(CONDUCTOR, item_id, token=event_id, watcher="loop-1", now=T0 + 10)
+    finally:
+        remove()
+    shadow.note_old_charge(identity(CONDUCTOR), item_id, "ev-shadow", T0 + 11)
     shadow.note_old_fire(OldFire(CONDUCTOR, T0 + 20, T0, frozenset({"wake"})))
     shadow.note_old_fire(OldFire(CONDUCTOR, T0 + 9000, T0 + 20, frozenset({"floor"})))
     shadow.note_old_fire(OldFire(CONDUCTOR, T0 + 9100, T0 + 9000, frozenset()))
     rows = ledger_shadow_store.read_wakes(tmp_path / "shadow.db")
-    assert [(r.side, r.item, r.reason) for r in rows] == [
-        (SIDE_OLD, item_id, "report:question"),
-        (SIDE_OLD, "", "backstop"),
-        (SIDE_OLD, "", "other"),
+    assert [(r.side, r.item, r.reason, r.token) for r in rows] == [
+        (SIDE_OLD, item_id, "report:question", event_id),
+        (SIDE_OLD, "", "backstop", ""),
+        (SIDE_OLD, "", "other", ""),
     ]
 
 
-def test_charges_between_reads_one_token_per_charge_in_the_window():
-    lw.note_wake(CONDUCTOR, "it_aaaa1111", token="ev-1", watcher="w", now=T0 + 1)
-    lw.note_wake(CONDUCTOR, "it_aaaa1111", token="stall:x", watcher="w", now=T0 + 2)
-    lw.note_wake(CONDUCTOR, "it_aaaa1111", token="ev-3", watcher="w", now=T0 + 3)
-    assert lw.charges_between(CONDUCTOR, T0 + 1, T0 + 2) == {"it_aaaa1111": ["stall:x"]}
-    assert lw.charges_between(CONDUCTOR, T0, T0 + 3) == {"it_aaaa1111": ["ev-3", "stall:x", "ev-1"]}
-    assert lw.charges_between("chat-nobody", T0, T0 + 3) == {}
+def test_a_charge_observer_that_raises_never_touches_the_wake():
+    told: list[tuple] = []
+
+    def broken(*args):
+        told.append(args)
+        raise RuntimeError("observer defect")
+
+    remove = lw.observe_charges(broken)
+    try:
+        assert lw.note_wake(CONDUCTOR, "it_aaaa1111", token="ev-1", watcher="w", now=T0)
+    finally:
+        remove()
+    assert told == [(CONDUCTOR, "it_aaaa1111", "ev-1", T0)]
+    assert lw.already_woke(CONDUCTOR, "it_aaaa1111", "ev-1", watcher="w")
+    assert lw._CHARGE_OBSERVERS == []
+
+
+def test_a_shadow_started_late_does_not_replay_a_wake_already_given(tmp_path):
+    item_id = _item()
+    work_ledger.apply_worker_report(CONDUCTOR, item_id, status="question", summary="which?")
+    assert len(_real_probe_wakes()) == 1, "the old patrol woke on it before the shadow ran"
+    before = lw._rate_path(CONDUCTOR).read_bytes()
+    clock = _Clock()
+    assert _ticks(_shadow(tmp_path, clock, running=lambda _k: True), clock, 1) == []
+    assert lw._rate_path(CONDUCTOR).read_bytes() == before, "the old budget is only read"
+
+
+def test_a_replaced_old_loop_starts_the_board_over(tmp_path):
+    _item(decision="budget: 600m")
+    clock = _Clock()
+    shadow = _shadow(tmp_path, clock, running=lambda _k: True)
+    first = {CONDUCTOR: OldPatrol(state="active", loop_id="nl-1")}
+    _ticks(shadow, clock, 3, first)
+    assert ShadowStore(tmp_path / "shadow.db").boards()[CONDUCTOR].streak == 3
+    clock.now += TICK_SECS
+    rows = shadow.tick({CONDUCTOR: OldPatrol(state="active", loop_id="nl-2")})
+    assert [r.reason for r in rows if r.reason.startswith("state:")] == ["state:started"]
+    board = ShadowStore(tmp_path / "shadow.db").boards()[CONDUCTOR]
+    assert (board.old_loop, board.streak) == ("nl-2", 1)
+
+
+def test_an_unreadable_item_does_not_end_a_stopped_board(tmp_path):
+    item_id = _item()
+    clock = _Clock()
+    shadow = _shadow(tmp_path, clock, running=lambda _k: True)
+    _ticks(shadow, clock, 1)
+    (work_ledger.items_dir(CONDUCTOR) / f"{item_id}.json").write_text("{", encoding="utf-8")
+    clock.now += TICK_SECS
+    rows = shadow.tick({CONDUCTOR: OldPatrol(state="stopped:user-stopped")})
+    assert "state:ended" not in [r.reason for r in rows]
+    assert not ShadowStore(tmp_path / "shadow.db").boards()[CONDUCTOR].ended
+
+
+def test_a_failed_conductor_turn_keeps_the_floor_awake(tmp_path):
+    """``gate._ledger_is_idle``: never idle while the conductor's turns fail."""
+    item_id = _item(decision="budget: 600m")
+    work_ledger.apply_worker_report(CONDUCTOR, item_id, status="progress", summary="on it")
+    clock = _Clock()
+    shadow = _shadow(tmp_path, clock, running=lambda _k: True)
+    assert [r.reason for r in _ticks(shadow, clock, 10)] == ["floor"]
+    failing = {CONDUCTOR: OldPatrol(state="active", failures=1)}
+    assert [r.reason for r in _ticks(shadow, clock, 10, failing)] == ["floor"]
+
+
+def test_a_charge_recorded_by_a_tick_that_died_is_not_recorded_twice(tmp_path):
+    store = ShadowStore(tmp_path / "shadow.db")
+
+    def wake(ts: float) -> Wake:
+        return Wake(ts, CONDUCTOR, SIDE_SHADOW, "it_aaaa1111", "report:done", "ev-1")
+
+    assert store.add_charge(wake(T0 + 10), after=T0)
+    assert not store.add_charge(wake(T0 + 20), after=T0), "the same charge, re-charged"
+    assert store.add_charge(wake(T0 + 30), after=T0 + 20), "a later charge of the token"
+
+
+def test_seed_from_gives_the_target_the_sources_seen_set_and_leaves_it_alone():
+    lw.note_wake(CONDUCTOR, "it_aaaa1111", token="ev-1", watcher="loop-1", now=T0)
+    before = lw._rate_path(CONDUCTOR).read_bytes()
+    assert lw.seed_from(CONDUCTOR, "copy", watcher="mine")
+    assert lw.already_woke("copy", "it_aaaa1111", "ev-1", watcher="mine")
+    assert lw._rate_path(CONDUCTOR).read_bytes() == before
+
+
+def test_a_long_board_key_is_kept_whole(tmp_path):
+    key = "chat-" + "x" * 400
+    store = ShadowStore(tmp_path / "shadow.db")
+    store.save([ledger_shadow_store.Board(key, T0)], [Wake(T0, key, SIDE_OLD, "", "floor")], now=T0)
+    assert list(store.boards()) == [key]
+    assert ledger_shadow_store.read_wakes(tmp_path / "shadow.db")[0].board == key
 
 
 @pytest.mark.parametrize(
@@ -254,3 +341,58 @@ def test_the_report_pairs_within_one_tick_and_lists_the_rest():
         "max_gap_secs": 200.0,
     }
     assert "only shadow: 2" in ledger_report.render(result)
+
+
+def test_the_report_pairs_in_time_order():
+    def wake(ts: float, side: str) -> Wake:
+        return Wake(T0 + ts, CONDUCTOR, side, "it_aaaa1111", "report:done")
+
+    rows = [wake(0, SIDE_SHADOW), wake(250, SIDE_OLD), wake(305, SIDE_SHADOW), wake(550, SIDE_OLD)]
+    assert ledger_report.pair(rows).summary()["paired"] == 2
+
+
+def test_the_floor_and_the_backstop_pair_as_one_quiet_floor_turn():
+    rows = [
+        Wake(T0, CONDUCTOR, SIDE_OLD, "", "backstop"),
+        Wake(T0 + 100, CONDUCTOR, SIDE_SHADOW, "", "floor"),
+    ]
+    assert ledger_report.pair(rows).summary()["paired"] == 1
+
+
+def test_a_stop_before_the_window_still_counts(tmp_path):
+    store = ShadowStore(tmp_path / "shadow.db")
+    store.save(
+        [],
+        [
+            Wake(T0, CONDUCTOR, SIDE_OLD, "", "state:stopped:user-stopped"),
+            Wake(T0 + 9000, CONDUCTOR, SIDE_SHADOW, "it_aaaa1111", "report:done"),
+        ],
+        now=T0 + 9000,
+    )
+    rows = ledger_shadow_store.read_wakes(tmp_path / "shadow.db", since=T0 + 3600)
+    assert ledger_report.pair(rows).summary()["old_stopped"] == 1
+
+
+def test_the_newest_state_of_a_board_outlives_the_row_bounds(tmp_path, monkeypatch):
+    monkeypatch.setattr(ledger_shadow_store, "MAX_WAKE_ROWS", 1)
+    store = ShadowStore(tmp_path / "shadow.db")
+    store.save([], [Wake(T0, CONDUCTOR, SIDE_OLD, "", "state:none")], now=T0)
+    store.save([], [Wake(T0 + i, CONDUCTOR, SIDE_OLD, "", "floor") for i in (1, 2)], now=T0)
+    reasons = [r.reason for r in ledger_shadow_store.read_wakes(tmp_path / "shadow.db")]
+    assert reasons == ["state:none", "floor"]
+
+
+def test_a_new_waking_report_ticks_the_board_at_once(tmp_path):
+    """Before the conductor can close the item, as the old patrol's push does."""
+    item_id = _item()
+    clock = _Clock()
+    shadow = _shadow(tmp_path, clock, running=lambda _k: True)
+    _ticks(shadow, clock, 1)
+    assert shadow.pushed(ACTIVE) == [], "the first look is a baseline"
+    work_ledger.apply_worker_report(CONDUCTOR, item_id, status="progress", summary="on it")
+    assert shadow.pushed(ACTIVE) == [], "progress wakes nobody"
+    work_ledger.apply_worker_report(CONDUCTOR, item_id, status="done", summary="merged")
+    clock.now += 10
+    rows = [r for r in shadow.pushed(ACTIVE) if not r.reason.startswith("state:")]
+    assert [(r.item, r.reason) for r in rows] == [(item_id, "report:done")]
+    assert shadow.pushed(ACTIVE) == [], "nothing new since"

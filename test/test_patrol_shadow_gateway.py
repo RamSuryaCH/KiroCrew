@@ -42,6 +42,8 @@ def _loop(loop_id="nl-1", board="chat-conductor", **over):
         last_fire_ts=100.0,
         created_ts=50.0,
         ledger_seen_fp="",
+        consecutive_start_failures=0,
+        consecutive_failed_cycles=0,
         monitor=monitor,
     )
     fields.update(over)
@@ -52,6 +54,8 @@ class _Svc:
     def __init__(self, loops):
         self.loops = loops
         self.observers = []
+
+    _memory_held: dict = {}
 
     def list_all(self):
         return list(self.loops)
@@ -66,6 +70,9 @@ class _Recorder:
 
     def note_old_fire(self, fire):
         self.fires.append(fire)
+
+    def note_old_charge(self, *_args):
+        pass
 
 
 def test_off_by_default_nothing_is_made(tmp_path):
@@ -112,18 +119,31 @@ def test_the_old_patrols_state_is_read_not_written():
             _loop(),
             _loop(loop_id="nl-2", board="chat-b", active=False, stopped_reason="user-stopped"),
             _loop(loop_id="nl-3", board="chat-c", approval_stalled=True),
+            _loop(loop_id="nl-4", board="chat-d", consecutive_failed_cycles=2),
         ]
     )
+    svc._memory_held = {"nl-4": "critical"}
     before = [vars(loop).copy() for loop in svc.loops]
     shadow = patrol_shadow.PatrolShadow(svc, _Recorder())  # type: ignore[arg-type]
-    states = {board: old.state for board, old in shadow.patrols().items()}
+    patrols = shadow.patrols()
     shadow.close()
-    assert states == {
-        "chat-conductor": "active",
-        "chat-b": "stopped:user-stopped",
-        "chat-c": "held:approval",
+    assert {board: (old.state, old.loop_id) for board, old in patrols.items()} == {
+        "chat-conductor": ("active", "nl-1"),
+        "chat-b": ("stopped:user-stopped", "nl-2"),
+        "chat-c": ("held:approval", "nl-3"),
+        "chat-d": ("held:memory", "nl-4"),
     }
+    assert patrols["chat-d"].failures == 2
     assert [vars(loop) for loop in svc.loops] == before
+
+
+def test_closing_removes_the_charge_observer():
+    from kiro_crew import ledger_wake
+
+    shadow = patrol_shadow.PatrolShadow(_Svc([]), _Recorder())  # type: ignore[arg-type]
+    assert len(ledger_wake._CHARGE_OBSERVERS) == 1
+    shadow.close()
+    assert ledger_wake._CHARGE_OBSERVERS == []
 
 
 def test_an_observer_fault_never_reaches_the_service(monkeypatch):

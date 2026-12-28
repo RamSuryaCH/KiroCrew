@@ -3,10 +3,11 @@
 Off unless ``KIROCREW_PATROL_SHADOW=1`` is set for the gateway. Off, :func:`start`
 returns before it creates a file, a task, a thread or an observer, and nothing in the
 old patrol changes. On, the shadow (:mod:`kiro_crew.events.ledger_source`) ticks every
-patrol interval on one thread of its own, and an AutoNudge observer hands it each turn
-the old patrol delivered. It reads the loop table and never writes it: no loop, timer,
-counter or rate file of the old patrol is touched, and every fault in it is caught and
-logged here, so it cannot change when or why the old patrol wakes.
+patrol interval on one thread of its own; a ``ledger_wake`` charge observer hands it
+each charge the old patrol's probe lands, and an AutoNudge observer each turn the old
+patrol delivered. It reads the loop table and never writes it: no loop, timer, counter
+or rate file of the old patrol is touched, and every fault in it is caught and logged,
+so it cannot change when or why the old patrol wakes.
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ def _is_ledger_loop(loop: Any) -> bool:
     return monitor is not None and str(getattr(monitor, "kind", "")) == probes.WORK_LEDGER
 
 
-def _state(loop: Any) -> str:
+def _state(svc: Any, loop: Any) -> str:
     """The old loop's state, as the shadow's records name it."""
     from kiro_crew.events.ledger_source import OLD_ACTIVE
     from kiro_crew.monitoring.models import MONITOR_STATE_VERSION
@@ -58,6 +59,8 @@ def _state(loop: Any) -> str:
         return f"stopped:{loop.stopped_reason or 'unknown'}"
     if loop.approval_stalled:
         return "held:approval"
+    if loop.id in (getattr(svc, "_memory_held", None) or {}):
+        return "held:memory"
     if getattr(loop.monitor, "version", None) != MONITOR_STATE_VERSION:
         return "held:version"
     return OLD_ACTIVE
@@ -74,6 +77,9 @@ class PatrolShadow:
             loop.id: _counters(loop) for loop in svc.list_all() if _is_ledger_loop(loop)
         }
         self.task: "asyncio.Task[None] | None" = None
+        from kiro_crew import ledger_wake
+
+        self._unobserve = ledger_wake.observe_charges(source.note_old_charge)
 
     def patrols(self) -> dict[str, "OldPatrol"]:
         """Every board with a work-ledger loop, and where that loop stands. ON THE LOOP."""
@@ -88,17 +94,25 @@ class PatrolShadow:
                 continue
             monitor = loop.monitor
             found[loop.slot_key] = OldPatrol(
-                state=_state(loop),
+                state=_state(self._svc, loop),
+                loop_id=str(loop.id),
                 last_fire=float(loop.last_fire_ts or 0.0),
                 created=float(loop.created_ts or 0.0),
                 streak=int(monitor.quiet_streak),
                 delivered_rev=str(monitor.ledger_delivered_revision or ""),
                 seen_fp=str(loop.ledger_seen_fp or ""),
+                failures=int(loop.consecutive_start_failures or 0)
+                + int(loop.consecutive_failed_cycles or 0),
             )
         return found
 
     def on_event(self, event: str, loop: Any) -> None:
-        """AutoNudge observer, ON THE LOOP: hand a delivered patrol turn to the shadow."""
+        """AutoNudge observer, ON THE LOOP: hand a delivered patrol turn to the shadow.
+
+        shortcut: a default patrol displaced mid-fire still delivers but emits no
+        ``fired``; its charges then ride the board's next delivered turn, so its row
+        lands late. Observe the fire settlement in the service if the report shows it.
+        """
         from kiro_crew.events.ledger_source import OldFire
 
         if event != "fired" or loop is None or not _is_ledger_loop(loop):
@@ -121,28 +135,36 @@ class PatrolShadow:
         self._pool.submit(_guarded, self._source.note_old_fire, fire)
 
     async def run(self) -> None:
-        from kiro_crew.events.ledger_source import TICK_SECS
+        """Tick every interval, and look for a pushed tick every push window between."""
+        from kiro_crew.events.ledger_source import PUSH_POLL_SECS, TICK_SECS
 
         running = asyncio.get_running_loop()
         try:
             delay = await running.run_in_executor(self._pool, self._source.next_delay)
         except Exception:  # noqa: BLE001 - a failed read only moves the first tick
             delay = float(TICK_SECS)
+        due = running.time() + delay
         while True:
-            await asyncio.sleep(delay)
-            delay = float(TICK_SECS)
+            await asyncio.sleep(max(0.0, min(PUSH_POLL_SECS, due - running.time())))
+            regular = running.time() >= due
+            if regular:
+                due = running.time() + TICK_SECS
             try:
                 patrols = self.patrols()
-                await running.run_in_executor(self._pool, self._source.tick, patrols)
+                step = self._source.tick if regular else self._source.pushed
+                await running.run_in_executor(self._pool, step, patrols)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - the shadow must never stop or reach the patrol
                 logger.warning("patrol shadow: a tick failed", exc_info=True)
 
     def close(self) -> None:
+        """Stop ticking and observing. Records already queued still land, on the shadow's
+        own thread; nothing here waits for them."""
+        self._unobserve()
         if self.task is not None:
             self.task.cancel()
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        self._pool.shutdown(wait=False)
 
 
 def _guarded(call: Callable[..., Any], *args: Any) -> None:

@@ -49,7 +49,7 @@ import threading
 import time
 from collections import OrderedDict
 from datetime import datetime
-from typing import Any, Callable
+from typing import Callable, Protocol
 
 from kiro_crew import irq, ledger_wake, work_ledger, work_preview
 from kiro_crew.probes import ledger_floor_check
@@ -179,6 +179,35 @@ def _never_looping(_session_key: str) -> bool:
     return False
 
 
+class WakeBudget(Protocol):
+    """Where a probe's wake budget and seen sets live: :mod:`kiro_crew.ledger_wake`'s calls."""
+
+    def already_woke(
+        self, conductor_key: str, item_id: str, token: str, *, watcher: str = ""
+    ) -> bool: ...
+
+    def within_rate_limit(
+        self, conductor_key: str, item_id: str, *, now: float | None = None
+    ) -> bool: ...
+
+    def note_wake(
+        self,
+        conductor_key: str,
+        item_id: str,
+        *,
+        token: str = "",
+        replaces: str = "",
+        watcher: str = "",
+        cause: str = "",
+        delivered: int = 0,
+        now: float | None = None,
+    ) -> bool: ...
+
+    def delivered_seq(self, conductor_key: str, item_id: str, *, watcher: str = "") -> int: ...
+
+    def forget_items(self, conductor_key: str, item_ids: list[str]) -> bool: ...
+
+
 class WorkLedgerProbe(irq.Probe):
     """Watch one conductor's work ledger.
 
@@ -195,10 +224,9 @@ class WorkLedgerProbe(irq.Probe):
         worker_background: ``session_key -> seconds since its harness last launched
             background work, or None``. Read only for the stall wake's text, never to
             decide whether it fires. Defaults to none.
-        budget: where the wake budget and the seen sets live: an object with
-            :mod:`kiro_crew.ledger_wake`'s ``already_woke``, ``within_rate_limit``,
-            ``note_wake``, ``delivered_seq`` and ``forget_items``. Defaults to that
-            module, the one budget every real watch shares. A reader that must not
+        budget: where the wake budget and the seen sets live (:class:`WakeBudget`).
+            Defaults to :mod:`kiro_crew.ledger_wake`, the one budget every real watch
+            shares. A reader that must not
             spend it (the Event side's shadow, :mod:`kiro_crew.events.ledger_source`)
             passes its own.
     """
@@ -211,9 +239,9 @@ class WorkLedgerProbe(irq.Probe):
         worker_looping: Callable[[str], bool] | None = None,
         worker_loop_held: Callable[[str], bool] | None = None,
         worker_background: Callable[[str], float | None] | None = None,
-        budget: Any = None,
+        budget: WakeBudget | None = None,
     ) -> None:
-        self._budget = ledger_wake if budget is None else budget
+        self._budget: WakeBudget = ledger_wake if budget is None else budget
         self._worker_running = worker_running or _always_idle
         self._worker_background = worker_background
         self._worker_closed = worker_closed or _always_open

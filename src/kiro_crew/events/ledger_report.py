@@ -2,9 +2,11 @@
 
 Read-only: it opens the shadow's records (:mod:`kiro_crew.events.ledger_shadow_store`)
 with SQLite's read-only mode and writes nothing. Two wakes pair when they name the same
-board, item and reason and lie at most :data:`TOLERANCE_SECS` apart, nearest first. A
-wake on a board while its old patrol was not active (stopped, held or gone, a
-``state:`` row) is counted as ``old side stopped``, not as a wake only one side has.
+board, item and reason (the floor and the backstop count as one) and lie at most
+:data:`TOLERANCE_SECS` apart, matched in time order. A shadow wake left over while its
+board's old patrol was not active (stopped, held or gone, by the last ``state:`` row at
+or before it, read from before the window too) is counted as ``old side stopped``, not
+as a wake only one side has.
 
 Run it where the gateway's data home is readable (an agent's sandbox hides the
 ``events`` folder): ``python -m kiro_crew.events.ledger_report [--hours N] [--json]``.
@@ -28,9 +30,12 @@ from kiro_crew.events.ledger_shadow_store import (
     read_wakes,
     store_path,
 )
+from kiro_crew.events.ledger_source import REASON_BACKSTOP, REASON_FLOOR
 
 #: The farthest apart two wakes may be and still pair: one patrol tick.
 TOLERANCE_SECS = float(TICK_SECS)
+#: The pairing kind of a floor or backstop wake.
+QUIET_FLOOR = "floor|backstop"
 #: The old states that mean its patrol is running.
 _ACTIVE = STATE_PREFIX + "active"
 
@@ -65,32 +70,50 @@ def _old_down(states: list[Wake], ts: float) -> bool:
     return last is not None and last.reason != _ACTIVE
 
 
+def _kind(reason: str) -> str:
+    """What two wakes must share to pair. The floor and the backstop are one quiet-floor
+    turn: which one a side names depends on when its turn landed against the 2 h line."""
+    return QUIET_FLOOR if reason in (REASON_FLOOR, REASON_BACKSTOP) else reason
+
+
 def pair(rows: list[Wake], *, tolerance: float = TOLERANCE_SECS) -> Pairing:
-    """Pair *rows* (oldest first). Pure."""
+    """Pair *rows* (oldest first). Pure.
+
+    Within each board, item and kind, both sides are walked in time order and each wake
+    takes the earliest counterpart still unpaired within *tolerance*. A shadow wake left
+    over while the board's old patrol was not active is ``old side stopped``.
+    """
     result = Pairing()
     states: dict[str, list[Wake]] = {}
-    wakes: dict[tuple[str, str, str], dict[str, list[Wake]]] = {}
-    for row in rows:
+    groups: dict[tuple[str, str, str], dict[str, list[Wake]]] = {}
+    for row in sorted(rows, key=lambda r: r.ts):
         if row.reason.startswith(STATE_PREFIX):
             if row.side == SIDE_OLD:
                 states.setdefault(row.board, []).append(row)
             continue
-        sides = wakes.setdefault((row.board, row.item, row.reason), {SIDE_OLD: [], SIDE_SHADOW: []})
+        sides = groups.setdefault((row.board, row.item, _kind(row.reason)), {})
         sides.setdefault(row.side, []).append(row)
-    for (board, _item, _reason), sides in sorted(wakes.items()):
-        shadow = list(sides.get(SIDE_SHADOW, []))
-        for old in sides.get(SIDE_OLD, []):
-            near = min(shadow, key=lambda s: abs(s.ts - old.ts), default=None)
-            if near is not None and abs(near.ts - old.ts) <= tolerance:
-                shadow.remove(near)
-                result.paired.append((old, near))
+    for (board, _item, _kind_), sides in sorted(groups.items()):
+        olds, shadows = sides.get(SIDE_OLD, []), sides.get(SIDE_SHADOW, [])
+        i = j = 0
+        left: list[Wake] = []
+        while i < len(olds) and j < len(shadows):
+            old, shadow = olds[i], shadows[j]
+            if abs(shadow.ts - old.ts) <= tolerance:
+                result.paired.append((old, shadow))
+                i, j = i + 1, j + 1
+            elif shadow.ts < old.ts:
+                left.append(shadow)
+                j += 1
             else:
                 result.only_old.append(old)
-        for left in shadow:
-            if _old_down(states.get(board, []), left.ts):
-                result.old_stopped.append(left)
+                i += 1
+        result.only_old.extend(olds[i:])
+        for shadow in left + shadows[j:]:
+            if _old_down(states.get(board, []), shadow.ts):
+                result.old_stopped.append(shadow)
             else:
-                result.only_shadow.append(left)
+                result.only_shadow.append(shadow)
     return result
 
 
