@@ -93,16 +93,15 @@ def bot_is_gone(slug: str) -> bool:
     from kiro_crew import members
     from kiro_crew.config.loader import KiroCrewConfig
     from kiro_crew.config.resolution import DEGRADED_WHOLE_CONFIG
+    from kiro_crew.config.unparsed import read_as_defaults
 
     try:
         cfg = KiroCrewConfig.load()
     except Exception:  # noqa: BLE001 - a config that cannot be read removes nobody
         return False
-    if (
-        getattr(cfg, "_base_unreadable", False)
-        or getattr(cfg, "_overlay_unreadable", False)
-        or set(getattr(cfg, "degraded_sections", ()) or ()) & {"agents", DEGRADED_WHOLE_CONFIG}
-    ):
+    # Any layer not read whole (a parse failure, a link whose target is gone) may hold it.
+    degraded = set(getattr(cfg, "degraded_sections", ()) or ())
+    if read_as_defaults(cfg) or degraded & {"agents", DEGRADED_WHOLE_CONFIG}:
         return False
     for name in cfg.agents:
         if not members.is_dispatchable_member_name(name):
@@ -281,12 +280,18 @@ class BotInbox:
             return True
 
         async def dispatch(port: Port, at: str, receive: Any) -> bool | None:
-            decided = await self._decide(thread)
-            if decided == _GONE:
-                await self._drop_all(port, at)
-                ended.set()
+            if await self._decide(thread) == _GONE:
+                if await self._drop_all(port, at):
+                    ended.set()
+                    return None
+                return False  # Not removed yet: tried again, with the reader's backoff.
+            # The thread is opened only for a row that may wake it.
+            first = await self._first_signed(port, at, thread.inbox)
+            if first is None:
                 return None
-            if decided == _WAIT:
+            if first is False:
+                return True  # A row left: look again.
+            if await self._decide(thread, open_thread=True) == _WAIT:
                 return False
             return await batcher.dispatch(port, at, receive)
 
@@ -304,10 +309,11 @@ class BotInbox:
             dispatch=dispatch,
         )
 
-    async def _decide(self, thread: _Thread) -> str:
+    async def _decide(self, thread: _Thread, *, open_thread: bool = False) -> str:
         """What the events waiting for this Bot mean now. Today: wake its own thread, once it
         can take a turn; drop them when the Bot is gone for good; else wait. The one place a
-        later choice (record them, ignore them) goes."""
+        later choice (record them, ignore them) goes. Without *open_thread* only the
+        roster is read, so nothing opens a thread before a row that may wake it is found."""
         from kiro_crew import crew_pause, members
         from kiro_crew.dashboard import goal_reminder
         from kiro_crew.dashboard.chat_utils_slots import slot_history_key
@@ -316,9 +322,14 @@ class BotInbox:
         state = self._orch.dashboard_state
         if slug is None or state is None:
             return _WAIT
+        # The roster decides, never the binding alone: a binding may outlive its Bot.
+        if await asyncio.to_thread(bot_is_gone, slug):
+            return _GONE
+        if not open_thread:
+            return _WAKE
         binding = await asyncio.to_thread(members.read_dm_binding, slug)
         if binding is None:
-            return _GONE if await asyncio.to_thread(bot_is_gone, slug) else _WAIT
+            return _WAIT
         slot_key, member = binding["slot_key"], binding["member"]
         await crew_pause.ensure_loaded()
         if crew_pause.holds_turn(slot_key):
@@ -332,9 +343,43 @@ class BotInbox:
         thread.tab, thread.member, thread.history = slot_key, member, slot_history_key(slot)
         return _WAKE
 
-    async def _drop_all(self, port: Port, box: str) -> None:
-        """The Bot is gone: what waits for it is acknowledged with no turn, and its inbox goes."""
+    async def _first_signed(self, port: Port, box: str, address: str) -> bool | None:
+        """Look at the first waiting row before anything opens the thread: True when it is
+        one this gateway signed for *address*, None when nothing waits, False when it was not
+        one and was acknowledged with no turn."""
+        from kiro_crew.channel_host import wake_rights
+
+        lease = await asyncio.to_thread(port.claim, address=box)
+        if lease is None:
+            return None
+        signed = await asyncio.to_thread(wake_rights.event_follows, address, lease["event"])
+        if signed is None:
+            logger.warning(
+                "bot inbox: dropped delivery %s, not signed for it", lease["delivery_id"]
+            )
+            await asyncio.to_thread(
+                port.ack, delivery_id=lease["delivery_id"], lease=lease["lease"]
+            )
+            return False
+        await asyncio.to_thread(
+            port.release, delivery_id=lease["delivery_id"], lease=lease["lease"], reason=""
+        )
+        return True
+
+    async def _drop_all(self, port: Port, box: str) -> bool:
+        """The Bot is gone: every row for it, parked ones too, is acknowledged with no turn,
+        and its inbox is removed. Whether it was; a row another lease holds keeps it."""
         dropped = 0
+        after: str | None = None
+        while True:
+            page = await asyncio.to_thread(port.backlog, address=box, after=after)
+            for found in page["inboxes"]:
+                for parked in found.get("parked_rows") or ():
+                    with contextlib.suppress(Fault):
+                        await asyncio.to_thread(port.requeue, delivery_id=parked["id"])
+            after = page["next"]
+            if after is None:
+                break
         while True:
             lease = await asyncio.to_thread(port.claim, address=box)
             if lease is None:
@@ -343,9 +388,13 @@ class BotInbox:
                 port.ack, delivery_id=lease["delivery_id"], lease=lease["lease"]
             )
             dropped += 1
-        with contextlib.suppress(Fault):
+        try:
             await asyncio.to_thread(port.forget, address=box)
+        except Fault as exc:
+            logger.info("bot inbox: the inbox of a gone Bot stays for now (%s)", exc.code)
+            return False
         logger.info("bot inbox: the Bot of %s is gone; %d event(s) dropped", box, dropped)
+        return True
 
     async def _receive(self, thread: _Thread, message: Message) -> NotNow | None:
         """Start one turn with *message* in the Bot's own thread, or say why it waits. An

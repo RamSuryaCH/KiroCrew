@@ -315,7 +315,10 @@ async def answer(
                 return "Cancelled. Nothing more from it wakes this chat."
             bot = await _bot_of(state, chat)
             if bot is not None and await found.source.cancel(session_key, bot, row_id):
-                return "Cancelled. Nothing more from it wakes this Bot."
+                return (
+                    "Cancelled. Nothing new from it wakes this Bot; an event it sent already "
+                    "may still come once."
+                )
             return "No such subscription wakes this chat."
         return await _subscribe(found, session_key, chat, body, binding, state)
     except Refused as refused:

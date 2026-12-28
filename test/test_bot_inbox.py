@@ -153,7 +153,8 @@ async def test_a_bots_rows_end_when_the_bot_is_gone(monkeypatch: pytest.MonkeyPa
 
 
 def _config(names: list[str], **marks: Any) -> Any:
-    return SimpleNamespace(agents={name: None for name in names}, degraded_sections=set(), **marks)
+    marks.setdefault("degraded_sections", set())
+    return SimpleNamespace(agents={name: None for name in names}, **marks)
 
 
 def test_a_bot_is_gone_only_when_the_config_reads_whole_without_it(
@@ -169,6 +170,11 @@ def test_a_bot_is_gone_only_when_the_config_reads_whole_without_it(
     found["cfg"] = _config([])
     assert bot_inbox.bot_is_gone("momo") is True
     found["cfg"] = _config([], _base_unreadable=True)
+    assert bot_inbox.bot_is_gone("momo") is False
+    # A layer that is a link whose target is gone may hold the Bot.
+    found["cfg"] = _config([], _config_layer_unread=True)
+    assert bot_inbox.bot_is_gone("momo") is False
+    found["cfg"] = _config([], degraded_sections={"agents"})
     assert bot_inbox.bot_is_gone("momo") is False
 
     def broken() -> Any:
@@ -279,16 +285,42 @@ async def test_a_gone_bots_events_are_dropped_and_its_inbox_removed(
     box = store.ensure(key=BOT)["address"]
     for n in range(3):
         store.send(address=box, event={"id": f"evt_1_{n}", "type": "kiro.event.match", "data": {}})
-    monkeypatch.setattr(members, "read_dm_binding", lambda slug: None)
+    # A row a reader set aside (parked) is dropped too, so the inbox can go.
+    lease = store.claim(address=box)
+    store.park(delivery_id=lease["delivery_id"], lease=lease["lease"], reason="failed: X")
+    # A binding that outlives its Bot does not keep it: the roster decides.
+    monkeypatch.setattr(members, "read_dm_binding", lambda slug: {"slot_key": "member-momo"})
     monkeypatch.setattr(bot_inbox, "bot_is_gone", lambda slug: True)
     handler = BotInbox(SimpleNamespace(dashboard_state=SimpleNamespace()), lambda: None)
     thread = bot_inbox._Thread(BOT)
     assert await handler._decide(thread) == bot_inbox._GONE
-    await handler._drop_all(store, box)
+    assert await handler._drop_all(store, box) is True
     assert store.backlog()["inboxes"] == []
-    # While it cannot be told, nothing is dropped.
+    # While it cannot be told, nothing is dropped, and no thread is opened before a row.
     monkeypatch.setattr(bot_inbox, "bot_is_gone", lambda slug: False)
-    assert await handler._decide(thread) == bot_inbox._WAIT
+    assert await handler._decide(thread) == bot_inbox._WAKE
+    monkeypatch.setattr(members, "read_dm_binding", lambda slug: None)
+    assert await handler._decide(thread, open_thread=True) == bot_inbox._WAIT
+
+
+@pytest.mark.asyncio
+async def test_a_row_not_signed_for_the_bot_is_dropped_before_any_thread_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wake_rights, "_key", lambda label: b"k" * 32)
+    store = _store(tmp_path)
+    box = store.ensure(key=BOT)["address"]
+    handler = BotInbox(SimpleNamespace(dashboard_state=None), lambda: None)
+    assert await handler._first_signed(store, box, BOT) is None
+    store.send(address=box, event={"id": "x", "type": "kiro.event.match", "data": {}})
+    assert await handler._first_signed(store, box, BOT) is False
+    assert store.backlog()["inboxes"][0]["waiting"] == 0
+    row = {"id": "evs_1", "to": BOT, "source": {"server": "fake"}}
+    signed = mcp_event_sink.signed_event(row, "occ", "[MCP event] x", {"eventId": "e"}, 1.0)
+    store.send(address=box, event=signed)
+    assert await handler._first_signed(store, box, BOT) is True
+    # Signed for this Bot: it stays for the reader.
+    assert store.backlog()["inboxes"][0]["waiting"] == 1
 
 
 def test_the_tools_offer_bot_as_a_target() -> None:

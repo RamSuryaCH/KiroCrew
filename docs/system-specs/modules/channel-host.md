@@ -1681,13 +1681,18 @@ when that tab is the Bot's own thread (a `member` slot whose live DM binding nam
 any other chat, a worker of the Bot included, is refused `not_your_address`. The Event service
 stores and sends to the address as to a chat's, and never reads it. The Bot handler
 (`BotInbox`) reads each Bot inbox in which something waits and decides what it means, in one
-place (`_decide`). For now it wakes the Bot's own thread: it opens the thread when it is closed,
-as a check-in does, waits while a crew pause holds it, and then hands over through the chat
+place (`_decide`). For now it wakes the Bot's own thread: once a row signed for that address
+waits (a row that is not is dropped first, before anything opens), it opens the thread when it
+is closed, as a check-in does, waits while a crew pause holds it, and then hands over through the chat
 reader's rules above (`wake_batch.Batcher`): after the running turn, one turn for what waited,
 a repeat starting none. Every MCP event's wake is untrusted, as in a chat. A row this gateway
-did not sign for that address is dropped with no turn. A Bot gone for good (the crew config
-reads whole and no crewmate has its id) has what waits dropped and its inbox removed, and its
-rows end through the source's `gone` check. It starts with MCP event subscriptions, so it is off
+did not sign for that address is dropped with no turn. A Bot gone for good (every config layer
+reads whole and no crewmate has its id: the roster decides, never a DM binding alone) has what
+waits dropped, parked rows included, and its inbox removed; while a lease still holds a row the
+inbox stays and is tried again. Its rows end through the source's `gone` check. A Bot's
+subscribe that names a server its own chat does not have is refused naming it: its kit's and its
+workers' servers are never used, so until the gateway-owned `kirocrew-watch` server lands a Bot
+has few servers to subscribe to. It starts with MCP event subscriptions, so it is off
 while `mcp_gateway.event_subscriptions.enabled` is. Known limit: rows are listed and cancelled
 by the session that made them; after a memory-store generation change the older rows still
 wake the Bot.
