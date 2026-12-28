@@ -69,6 +69,12 @@ from kiro_crew.dashboard.turn_dispatch import native_cancel_ack_timeout_secs
 logger = logging.getLogger(__name__)
 
 CANCEL_PATH: Final = "/v1/responses/{response_id}/cancel"
+#: A stop of a grant's turn that did not end it is tried again after this long, then after
+#: twice as long each time, up to the second number. Chosen, not measured.
+STOP_RETRY_SECS: float = 1.0
+STOP_RETRY_MAX_SECS: float = 30.0
+#: The live record's mark of a turn whose stop is tried again until it ends.
+_RETRYING: Final = "crew_api_stop_retrying"
 
 
 def _response(found: dict[str, Any]) -> dict[str, Any]:
@@ -116,18 +122,75 @@ async def _cancel(request: web.Request) -> web.Response:
     return web.json_response(built)
 
 
-async def _stop_grant_turn(state: Any, slot: Any) -> dict[str, Any]:
+async def _stop_grant_turn(state: Any, slot: Any, hard: bool = False) -> dict[str, Any]:
     """Stop the turn on *slot* of a grant that ended or was paused.
 
-    The stop is the cooperative one, except while the turn's session is compacting:
-    a cooperative stop is declined then, so this one is forced, as the owner's second
-    press is. It cancels the compaction and restarts that one request's session, whose
-    agent then keeps only a recent excerpt of the conversation, as after that press.
+    The stop is the cooperative one, except for a *hard* one and while the turn's session
+    is compacting: a cooperative stop is declined then, so this one is forced, as the
+    owner's second press is. It cancels the compaction and restarts that one request's
+    session, whose agent then keeps only a recent excerpt of the conversation, as after
+    that press.
     """
-    compacting = _compaction_in_flight(state, _cancel_target(slot))
-    return await stop_slot_turn(
-        state, slot, source="crew_api", force=compacting, escalate=compacting
-    )
+    forced = hard or _compaction_in_flight(state, _cancel_target(slot))
+    if hard and slot.running and slot._stop_state == "idle":
+        # The engine took the earlier stop and the turn runs on. ``stop_slot_turn`` kills
+        # only a turn whose cooperative stop is pending; it would ask the engine again.
+        slot._stop_state = "soft_pending"
+    return await stop_slot_turn(state, slot, source="crew_api", force=forced, escalate=forced)
+
+
+async def _try_stop(
+    state: Any, request: web.Request | None, entry: dict[str, Any], hard: bool = False
+) -> None:
+    """One stop of the turn of *entry*, its approvals refused first. Never raises."""
+    slot, stream = entry["slot"], entry["stream"]
+    try:
+        await stop_turn_refusing_its_approvals(
+            state,
+            request,
+            slot.key,
+            functools.partial(_stop_grant_turn, state, slot, hard),
+            refused=stream.ended_by_cancel if stream is not None else None,
+        )
+    except Exception:  # noqa: BLE001 - one turn's failed stop must not skip the others
+        logger.warning("could not stop a turn of an ended local grant", exc_info=True)
+        if getattr(slot, "_stop_state", None) == "killing":
+            # The kill that raised is over. Left so, every later stop would do nothing.
+            slot._stop_state = "soft_pending"
+
+
+def _stopping(state: Any) -> bool:
+    """Whether the gateway is stopping (``crew_api_bot_wake.lose_running_wakes``)."""
+    return bool(getattr(getattr(state, "_crew_api_bot_wakes", None), "stopping", False))
+
+
+async def _stop_until_ended(
+    state: Any,
+    request: web.Request | None,
+    entry: dict[str, Any],
+    tried: "asyncio.Future[None]",
+) -> None:
+    """Stop the turn of *entry* again until it has ended, after its first stop *tried*.
+
+    Each stop is the cooperative one until a cancel-acknowledgement budget has passed, and
+    a hard one from then on. A stop still at work is left to finish, except that the first
+    hard one waits for no cooperative one. Ends when the gateway stops, which ends the turn.
+    """
+    clock = asyncio.get_running_loop().time
+    asked, pause, hard = clock(), STOP_RETRY_SECS, False
+    while True:
+        await asyncio.wait({entry["ended"]}, timeout=pause)
+        if entry["ended"].done() or _stopping(state):
+            return
+        pause = min(pause * 2, STOP_RETRY_MAX_SECS)
+        overdue = clock() - asked >= native_cancel_ack_timeout_secs()
+        # A turn between two attempts starts no other one (``STOP_ASKED``).
+        if not getattr(entry["slot"], "turn_running", True):
+            continue
+        if tried.done() or (overdue and not hard):
+            hard = overdue
+            tried = asyncio.ensure_future(_try_stop(state, request, entry, hard))
+            backgrounds._hold(tried)
 
 
 def _running(state: Any, store: ResponseStore) -> list[dict[str, Any]]:
@@ -141,11 +204,9 @@ def _running(state: Any, store: ResponseStore) -> list[dict[str, Any]]:
 async def stop_turns_of_grant(request: web.Request, grant_id: str) -> int:
     """Stop every running turn whose session belongs to local grant *grant_id*.
 
-    Each is stopped by :func:`_stop_grant_turn`, and a tool approval it waits on is
-    refused in the step that starts the stop and cannot be allowed afterwards. A
-    stop that raises is logged and the next turn is stopped all the same. The wait
-    for all of them to be kept is one cancel-acknowledgement budget. Returns how
-    many were running.
+    Each is stopped by :func:`_stop_turns_of_grant`, and a tool approval it waits on is
+    refused in the step that starts the stop and cannot be allowed afterwards. Returns
+    how many were running: one that has not ended by then is stopped again until it has.
 
     The grant's running workflow runs are cancelled too
     (``crew_api_workflows.cancel_runs_of_grant``) and counted with its turns.
@@ -187,27 +248,31 @@ async def _stop_turns_of_grant(
     entries: list[dict[str, Any]] | None = None,
 ) -> int:
     """Stop *grant_id*'s running turns: those in *entries* when given (the sweep's
-    snapshot), else every one live now."""
+    snapshot), else every one live now. Returns how many, whether they ended or not.
+
+    Every way a grant's turn is stopped comes here. Each turn's stop runs on its own, so
+    one that hangs or raises holds up no other, and so does what tries it again until the
+    turn has ended (:func:`_stop_until_ended`). The caller waits at most two
+    cancel-acknowledgement budgets, one for the stops and one for the turns to be kept,
+    and must not say that they ended."""
     pool = _running(state, store) if entries is None else entries
     running = [entry for entry in pool if belongs_to(entry, grant_id)]
     # Every turn is marked before any stop is awaited: a turn whose attempt ends while
     # another's stop runs must not start a retry that admission then refuses.
     for entry in running:
         entry[STOP_ASKED] = True
+    tries = []
     for entry in running:
-        slot = entry["slot"]
-        stream = entry["stream"]
-        try:
-            await stop_turn_refusing_its_approvals(
-                state,
-                request,
-                slot.key,
-                functools.partial(_stop_grant_turn, state, slot),
-                refused=stream.ended_by_cancel if stream is not None else None,
+        tried = asyncio.ensure_future(_try_stop(state, request, entry))
+        backgrounds._hold(tried)
+        tries.append(tried)
+        if not entry.get(_RETRYING):
+            entry[_RETRYING] = True
+            backgrounds._hold(
+                asyncio.ensure_future(_stop_until_ended(state, request, entry, tried))
             )
-        except Exception:  # noqa: BLE001 - one turn's failed stop must not skip the others
-            logger.warning("could not stop a turn of a revoked local grant", exc_info=True)
     if running:
+        await asyncio.wait(tries, timeout=native_cancel_ack_timeout_secs())
         await asyncio.wait(
             {entry["ended"] for entry in running}, timeout=native_cancel_ack_timeout_secs()
         )

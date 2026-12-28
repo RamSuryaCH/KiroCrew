@@ -530,6 +530,7 @@ async def _stream(
             sent = _reply_sent()
             record = answering.reply("failed", error=refusal.message)
             closed_on_error = True
+            stopped = hold is not None and hold.raised(refusal, record)
         else:
             if hold is not None:
                 hold.mark(answering.kept, final)
@@ -541,17 +542,16 @@ async def _stream(
             batch += events.end(final)
             sent = _reply_sent(ended=True)
             record = sent.end(answering.kept)[-1]["response"]
-            closed_on_error = False
+            closed_on_error = stopped = False
         # Kept before the last events leave: a reader that saw the turn end finds it.
         kept = True
-        await keep(
-            record,
-            {
-                "deltas": list(sent.deltas),
-                "item_id": answering.item_id,
-                "error": closed_on_error,
-            },
-        )
+        stream = {
+            "deltas": list(sent.deltas),
+            "item_id": answering.item_id,
+            "error": closed_on_error,
+        }
+        # A stream that closed on an error is kept for a failed turn alone.
+        await keep(record, None if stopped else stream)
         await _write(batch)
     except ConnectionResetError:
         # The reader is gone: nobody is left to read this turn. A recovery may have
