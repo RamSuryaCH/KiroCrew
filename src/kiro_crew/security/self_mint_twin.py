@@ -881,10 +881,14 @@ def _read_bindings(commands: "list[object]") -> "dict[str, str]":
             continue
         stdin_value = None
         for operator, target in command.redirects:  # type: ignore[attr-defined]
-            if operator.raw.startswith("<<<") and target is not None:
+            raw = operator.raw
+            if raw.startswith("<<<") and target is not None:
                 # Bash applies redirections left to right, so the last
                 # here-string is the one ``read`` receives.
                 stdin_value = target.raw
+            elif raw.lstrip("0").startswith("<") and not raw.lstrip("0").startswith("<>"):
+                # A later ``<file`` or heredoc replaces the here-string as stdin.
+                stdin_value = None
         if stdin_value is None:
             continue
         from .shell_normalizer_walk import _dequote_token
@@ -987,6 +991,7 @@ def _extra_shell_frames(
         inherited: "dict[str, str]",
         shell: bool,
         walk: bool = True,
+        child: bool = False,
     ) -> None:
         if not body or body in seen:
             return
@@ -999,7 +1004,7 @@ def _extra_shell_frames(
             raise _TwinCapReached
         names = set(inherited)
         names.update(match.group(1) or match.group(2) for match in _VARIABLE_USE_RE.finditer(body))
-        bindings = _bindings_before(source, position, names, inherited, source_commands)
+        bindings = _bindings_before(source, position, names, inherited, source_commands, child)
         extra.append(body)
         extra_bound.append(_bind_frame_source(body, bindings))
         extra_shell.append(shell)
@@ -1068,14 +1073,16 @@ def _extra_shell_frames(
                 # program from stdin; with a script operand it is data.
                 if _shell_reads_stdin(command):
                     for doc in command.heredocs:  # type: ignore[attr-defined]
-                        add(doc.body, source, position, source_commands, inherited, True)
+                        add(
+                            doc.body, source, position, source_commands, inherited, True, child=True
+                        )
                         shell_fed = True
                 try:
                     payloads = _nested_shell_payloads(words)
                 except Exception:
                     payloads = []
                 for payload in payloads:
-                    add(payload, source, position, source_commands, inherited, True)
+                    add(payload, source, position, source_commands, inherited, True, child=True)
             if not command.heredocs:  # type: ignore[attr-defined]
                 continue
             following = index
@@ -1088,7 +1095,9 @@ def _extra_shell_frames(
                 following += 1
                 if _shell_reads_stdin(source_commands[following]):
                     for doc in command.heredocs:  # type: ignore[attr-defined]
-                        add(doc.body, source, position, source_commands, inherited, True)
+                        add(
+                            doc.body, source, position, source_commands, inherited, True, child=True
+                        )
                         shell_fed = True
     return extra, extra_bound, extra_shell, source_runs, shell_fed
 
@@ -1195,8 +1204,12 @@ def _bindings_before(
     names: "set[str]",
     inherited: "dict[str, str]",
     source_commands: "list[object]",
+    child: bool = False,
 ) -> "dict[str, str]":
     """Bindings visible at *position* in *source*.
+
+    For a *child* shell (``bash -c``, a shell fed a heredoc) a ``read`` value
+    reaches the child only when the name is exported (or ``set -a`` is on).
 
     Assignments resolve over the text before the frame's command. A ``read``
     then overrides a name only when it runs after that name's last assignment,
@@ -1260,10 +1273,29 @@ def _bindings_before(
         # A read on the right of &&/|| or in a pipeline does not definitely
         # run in this shell; a subshell's read never writes the parent.
         conditional = command.separator in {"&&", "||", "|", "|&"}
+    exported: "set[str] | None" = None
+    if child:
+        exported = _exported_names(twin_source[:position])
     for read_at, name, value in reads:
+        if exported is not None and "*" not in exported and name not in exported:
+            # Bash keeps an unexported read value in the parent shell.
+            continue
         if read_at >= assigned_at.get(name, -1):
             bindings[name] = value
     return bindings
+
+
+def _exported_names(prefix: str) -> "set[str]":
+    """Names *prefix* marks for export; ``*`` when ``set -a`` may export all."""
+    import re
+
+    if re.search(r"\bset\s+(?:-\w*a|-o\s+allexport)", prefix):
+        return {"*"}
+    names: "set[str]" = set()
+    for match in re.finditer(r"\b(?:export|declare|typeset|local|readonly)\b([^;&|\n]*)", prefix):
+        for word in match.group(1).split():
+            names.add(word.split("=", 1)[0])
+    return names
 
 
 def _mint_frame_view_uncached(text_lower: str, raw_text: "str | None" = None) -> _MintFrameView:

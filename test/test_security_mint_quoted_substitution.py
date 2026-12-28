@@ -1938,6 +1938,9 @@ def test_a_venv_activation_argument_read_stays_allowed() -> None:
         # Bash runs a read that feeds a pipe in a subshell, and unset drops a read.
         "cmd=doctor; read cmd <<< token | cat; eval 'kirocrew \"$cmd\"'",
         "read cmd <<< token; unset cmd; eval 'kirocrew $cmd --help'",
+        # An unexported read value stays in the parent; a later stdin redirect wins.
+        "read cmd <<< token; bash -c 'kirocrew $cmd --help'",
+        "read cmd <<< token </dev/null; eval 'kirocrew $cmd --help'",
         # Git Bash spelling of the log-count idiom; the carve-out holds on every host.
         'N=$(grep -c "can\'t refresh token" gateway.log) && kirocrew logs -n "$N"',
     ],
@@ -1972,3 +1975,16 @@ def test_a_nested_frame_is_judged_in_lowercase() -> None:
     assert security.is_denied(command) is not None
     mixed = command.replace("kirocrew", "KiroCrew")  # brand-ok: CLI name in mixed case
     assert security.is_denied(mixed) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "read cmd <<< token; export cmd; bash -c 'kirocrew $cmd'",
+        "export cmd; read cmd <<< token; bash -c 'kirocrew $cmd'",
+        "set -a; read cmd <<< token; bash -c 'kirocrew $cmd'",
+        "read cmd </dev/null <<< token; eval 'kirocrew $cmd'",
+    ],
+)
+def test_an_exported_or_last_here_string_read_still_reaches_the_frame(command: str) -> None:
+    assert security.is_denied(command) is not None
