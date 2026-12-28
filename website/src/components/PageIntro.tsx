@@ -19,12 +19,13 @@ import { Btn, IconButton } from './ui'
  * the user closes it (`hooks/usePageIntro.ts`). Named apart from the guided tour,
  * whose code already calls one of its kinds a page guide (`guide/GuideLayer.tsx`).
  * `className` gives it the page title's left edge, which a scroller's gutter is not. While `stay` answers true as
- * the new chat is ready, the user is kept on the page.
+ * the new chat is ready, the user is kept on the page. `undefined` is as without it: the chat opens only when the
+ * user is still on the page.
  */
 export default function PageIntro({ page, className, stay, onClose, onTurnOff }: {
   page: PageIntroPage
   className: string
-  stay?: () => boolean
+  stay?: () => boolean | undefined
   onClose: () => void
   onTurnOff: () => void
 }) {
@@ -36,11 +37,14 @@ export default function PageIntro({ page, className, stay, onClose, onTurnOff }:
   // A desktop window's close button may quit the app and its schedules, unless its setting was read and says otherwise.
   const { closeAction, closeActionSupported } = useCloseAction()
   const mayQuit = isElectron && !(closeActionSupported && closeAction === 'background')
-  const discover = page === 'discover'
+  const [title, body, chatLabel, prompt] = {
+    schedule: [i18nT('components.pageIntro.schedule_title'), mayQuit ? i18nT('components.pageIntro.schedule_body_while_running') : i18nT('components.pageIntro.schedule_body'), i18nT('components.pageIntro.set_up_in_chat'), i18nT('components.pageIntro.schedule_example_prompt')],
+    artifacts: [i18nT('components.pageIntro.artifacts_title'), i18nT('components.pageIntro.artifacts_body'), i18nT('components.pageIntro.make_in_chat'), i18nT('components.pageIntro.artifacts_example_prompt')],
+    discover: [i18nT('components.pageIntro.discover_title'), i18nT('components.pageIntro.discover_body'), i18nT('components.pageIntro.try_in_chat'), i18nT('components.pageIntro.discover_example_prompt')],
+  }[page]
   // A new chat needs the gateway, so its button is off without one, as the sidebar's New chat is: not `disabled`, so Tab reaches it and a press says why.
   const connected = useConnected()
   const connecting = useGatewayConnecting()
-  const chatLabel = discover ? i18nT('components.pageIntro.try_in_chat') : i18nT('components.pageIntro.set_up_in_chat')
   const offline = connected ? undefined : offlineProps(false, i18nT('utils.offline.create_sessions'), chatLabel, connecting)
   const reason = offline?.title
   const refusal = useRef<AgentSwitchNotice | null>(null)
@@ -55,7 +59,6 @@ export default function PageIntro({ page, className, stay, onClose, onTurnOff }:
   const setUpInChat = useMutation({
     networkMode: 'always',
     mutationFn: async () => {
-      const prompt = discover ? i18nT('components.pageIntro.discover_example_prompt') : i18nT('components.pageIntro.schedule_example_prompt')
       const view = await createChatForView(dispatch, store.getState, { defaultFolder: true, startModeDefault: true, prefill: prompt })
       // A page that says no to `stay` is still the one on screen, whatever its route is by then (Discover's tabs).
       const shown = view.shown || (view.opened && stay?.() === false)
@@ -67,11 +70,11 @@ export default function PageIntro({ page, className, stay, onClose, onTurnOff }:
     <div className={`${className} mb-4`}>
       <section aria-labelledby={titleId} data-testid="page-intro" className="max-w-[600px] rounded-lg border border-border bg-card p-4">
         <div className="flex items-start justify-between gap-3">
-          <h2 id={titleId} className="m-0 text-sm font-semibold text-text">{discover ? i18nT('components.pageIntro.discover_title') : i18nT('components.pageIntro.schedule_title')}</h2>
+          <h2 id={titleId} className="m-0 text-sm font-semibold text-text">{title}</h2>
           <IconButton aria-label={i18nT('components.pageIntro.close')} className="shrink-0 -mt-1 -mr-1" onClick={onClose}><X size={14} aria-hidden="true" /></IconButton>
         </div>
         <p className="m-0 mt-1 text-[13px] leading-relaxed text-muted">
-          {discover ? i18nT('components.pageIntro.discover_body') : mayQuit ? i18nT('components.pageIntro.schedule_body_while_running') : i18nT('components.pageIntro.schedule_body')}
+          {body}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
           {/* Spread only while offline: `aria-disabled="false"` would contradict `busy`. */}

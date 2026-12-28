@@ -4,7 +4,7 @@ import { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Bookmark, Globe, X, Loader2, LayoutDashboard, Table as TableIcon, Folder as FolderIcon, FolderPlus, ChevronDown, Star, FileText, FilePlus, Shapes } from 'lucide-react'
-import { useCollapseOnScroll, COLLAPSE_MS, CHROME_ATTR } from '../hooks/useCollapseOnScroll'
+import { useCollapseOnScroll, CHROME_ATTR } from '../hooks/useCollapseOnScroll'
 import { DndContext, DragOverlay, MeasuringStrategy, type DragEndEvent, type DragStartEvent } from '@dnd-kit/core'
 import SegmentedControl from '../components/SegmentedControl'
 import { api } from '../api/client'
@@ -34,6 +34,8 @@ import ArtifactScopeChips, { type ArtifactChatScopeParam } from '../components/l
 import type { SortKey, SortState, LibraryDrag, FolderActions } from '../components/library/LibraryTable'
 import { useColumnCount } from '../hooks/useColumnCount'
 import { useConfirm } from '../components/ConfirmDialog'
+import PageIntro from '../components/PageIntro'
+import { usePageIntro } from '../hooks/usePageIntro'
 
 import { i18nT } from '../i18n/t'
 import { LiveSitesNotice } from '../components/library/LiveSiteLink'
@@ -49,80 +51,13 @@ import {
   FolderBreadcrumbBar,
 } from './ArtifactsPageFolders'
 import { type GridEntry, VIRTUALIZE_AT, LibraryMasonry } from './ArtifactsPageGallery'
-import { SessionDocsGallery, RemoteBrowseSection } from './ArtifactsPageSections'
+import { CollapsibleChrome, SessionDocsGallery, RemoteBrowseSection } from './ArtifactsPageSections'
 import { useArtifactsPageCreate } from './useArtifactsPageCreate'
 import { ArtifactsSideNav, type LibrarySelection } from './ArtifactsPageSideNav'
 import { ArtifactsHome, ArtifactCardGrid } from './ArtifactsPageHome'
 import { ArtifactsQuickCreate } from './ArtifactsPageQuickCreate'
 
 export { VIRTUALIZE_AT } from './ArtifactsPageGallery'
-
-/**
- * Collapses its children to zero height when `collapsed`, freeing the space for
- * whatever follows in the flex column.
- *
- * Animates an explicitly MEASURED height rather than interpolating
- * `grid-template-rows` between `1fr` and `0fr`: that interpolation is not
- * implemented uniformly across engines, and the scroll defect this serves was
- * reported from WebKit — the same trap as shipping `overflow-clip-margin`, which
- * WebKit does not implement, to fix a WebKit-only clipping bug.
- *
- * The height stays `auto` until the first measurement lands, so nothing is
- * clipped on the first paint, and a ResizeObserver keeps the number honest when
- * the toolbar rewraps (a rotation, a longer tag name, a locale change).
- */
-function CollapsibleChrome({ collapsed, outsetX = false, children }: { collapsed: boolean; outsetX?: boolean; children: React.ReactNode }) {
-  const inner = useRef<HTMLDivElement | null>(null)
-  const shell = useRef<HTMLDivElement | null>(null)
-  const [natural, setNatural] = useState<number | null>(null)
-
-  useEffect(() => {
-    const el = inner.current
-    if (!el) return
-    const measure = () => setNatural(el.offsetHeight)
-    measure()
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [])
-
-  // `inert` is not a typed React 18 prop, and it is what keeps a zero-height
-  // toolbar out of the tab order and off the accessibility tree instead of
-  // leaving invisible-but-focusable controls behind. Engines without it simply
-  // ignore the attribute.
-  useEffect(() => {
-    shell.current?.toggleAttribute('inert', collapsed)
-  }, [collapsed])
-
-  return (
-    <div
-      ref={shell}
-      {...{ [CHROME_ATTR]: '' }}
-      className="overflow-hidden transition-[height,opacity,margin] ease-out motion-reduce:transition-none"
-      // Duration comes from the hook's constant, not a Tailwind `duration-*`
-      // class: the settle window that stops the collapse from re-triggering is
-      // derived from the same number, and a hardcoded class here would let the
-      // two drift apart silently.
-      style={{
-        height: collapsed ? 0 : (natural ?? undefined),
-        // 4px of clip room so a focused control's outline is not cut off. The
-        // inline outset is opt-in: only a parent with a side gutter can absorb it
-        // without gaining a sideways scroll.
-        margin: outsetX ? (collapsed ? '0 -4px' : '-4px') : (collapsed ? '0' : '-4px 0'),
-        opacity: collapsed ? 0 : 1,
-        transitionDuration: `${COLLAPSE_MS}ms`,
-      }}
-    >
-      {/* `flow-root` is load-bearing, not cosmetic. Without it this wrapper is
-        * not a block-formatting context, so the last child's bottom margin
-        * (the toolbar's `mb-3`) collapses THROUGH it and is not counted in
-        * `offsetHeight` — the measured height then comes out 12px short, the
-        * shell clips exactly that margin, and the gap between the chrome and
-        * the section below it disappears. */}
-      <div ref={inner} className={`flow-root ${outsetX ? 'p-1' : 'py-1'}`}>{children}</div>
-    </div>
-  )
-}
 
 export default function ArtifactsPage() {  const navigate = useNavigate()
   const qc = useQueryClient()
@@ -870,6 +805,14 @@ export default function ArtifactsPage() {  const navigate = useNavigate()
   // The inline folder-name inputs (new folder, rename) are the only unsaved
   // drafts on this page; the filter box is a query, not content.
   const handoffSafe = !creatingFolder && !renamingFolderId
+  // For a chat that the page guide asked for, read when it is ready: with a folder name
+  // open, or this visit over, the user stays where they are.
+  const staysHere = useRef(false)
+  useEffect(() => {
+    staysHere.current = !handoffSafe
+    return () => { staysHere.current = true }
+  }, [handoffSafe])
+  const intro = usePageIntro('artifacts')
 
   // Hooks must run before the `isLoading` early return below, so the scroll
   // wiring lives here rather than beside the JSX it feeds.
@@ -885,8 +828,10 @@ export default function ArtifactsPage() {  const navigate = useNavigate()
   // Use provider capability, not asynchronously loaded rows, so pending, empty,
   // filtered, and failed remote reads all keep the same scroll ownership.
   // A desktop draws the card grid in page flow, never the virtualized masonry.
+  // While the page guide shows, the page scrolls too: above a height-locked gallery
+  // it would leave a low window no room for the cards.
   const galleryOwnsScroll = !sideNav && view === 'grid' && gridEntries.length >= VIRTUALIZE_AT && cols > 1
-    && discoveryProviders.length === 0
+    && discoveryProviders.length === 0 && !intro.shown
   // Hide-on-scroll for the page's own chrome. At 390x844 the title, subtitle,
   // heading row and filter rows pin 317px — 38% of the viewport — above a 527px
   // gallery. This is only reachable when the masonry owns the axis (so, several
@@ -1006,10 +951,13 @@ export default function ArtifactsPage() {  const navigate = useNavigate()
           </CollapsibleChrome>
         </div>
       <div
-        className={`px-4 md:px-6 ${
+        ref={intro.contentRef}
+        tabIndex={intro.focusable ? -1 : undefined}
+        className={`px-4 md:px-6 ${intro.focusable ? 'outline-none' : ''} ${
           galleryOwnsScroll ? 'flex flex-col flex-1 min-h-0' : 'pb-8'
         }`}
       >
+        {intro.shown && <PageIntro page="artifacts" className="pl-rail-offset-0 pr-rail-offset-0" stay={() => staysHere.current || undefined} onClose={intro.close} onTurnOff={intro.turnOff} />}
         {/* No hand-off while a folder-name input (new folder / rename) is
             open — its text is unsaved and the hand-off unmounts this page.
             Otherwise every failure here is a read or an action on persisted
