@@ -1048,6 +1048,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     )
     from kiro_crew.mcp_discovery_probe import (  # noqa: F401
         _ENV_NOT_A_MAP_ERROR,
+        _ERROR_LINE,
         _EXIT_CODE_WAIT_SECS,
         _MAX_BANNER_LINES,
         _STDERR_FIRST_WAIT_SECS,
@@ -1060,6 +1061,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _STDOUT_TAIL_LINES,
         _STDOUT_WITHHELD,
         _STOPPED_AFTER_LISTING,
+        _end_and_cause,
         _handlers_answer,
         _last_lines,
         _lists_before_handlers,
@@ -1256,6 +1258,7 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.security.redaction import redact_credentials_and_spans  # noqa: F401
     from kiro_crew.user_json import (  # noqa: F401
         NOT_UTF8_REASON,
+        jsonc_error_line,
         loads_user_jsonc,
         wide_bom_reason,
     )
