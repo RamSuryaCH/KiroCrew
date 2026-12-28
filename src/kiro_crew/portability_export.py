@@ -135,7 +135,7 @@ def _backup_sqlite(src: Path, dst: IO[bytes]) -> int:
 
 
 def _keep_for_export(rel: PurePath) -> bool:
-    """The old loop's by-name filters, unchanged and in the same order.
+    """The old loop's by-name filters, in the same order.
 
     Purely lexical, and it has to stay that way: this runs on a child the walk
     has not verified yet, so a filesystem call here would be the very probe the
@@ -152,12 +152,13 @@ def _keep_for_export(rel: PurePath) -> bool:
     # ``str(rel)`` is backslash-separated, so ``PurePosixPath`` parses the whole
     # relative path as a SINGLE component. ``.name`` is then the entire path and
     # ``.parts`` has length one, so the ``EXPORT_EXCLUDE`` basename set and the
-    # ``EXCLUDE_DIRS`` walk both stop matching -- ``workspace/notes/.env`` was
+    # ``EXCLUDE_DIRS`` match both stop matching -- ``workspace/notes/.env`` was
     # exported on Windows. Rebuilding from ``parts`` keeps the separator the
     # exclusion rules are written against.
     if _is_excluded(PurePosixPath(*rel.parts)) or _in_rebuildable_dir(rel.parts):
         return False
-    return not (rel.parts[0] == "skills" and "auto" in rel.parts)
+    # Only the auto-skill root itself: a user skill may hold its own ``auto/`` folder.
+    return rel.parts[:2] != ("skills", "auto")
 
 
 def _keep_store_for_export(rel: PurePath) -> bool:

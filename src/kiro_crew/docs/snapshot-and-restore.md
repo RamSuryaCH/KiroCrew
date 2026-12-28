@@ -538,6 +538,18 @@ keep a script job's secret out of it, save the secret in
 remove a value the job already holds in its `env` map, and the archive still
 carries that value, so take it out of the job as well.
 
+It also leaves out these names where Kiro Crew keeps its own runtime state:
+`snapshots/` and `uploads/` folders at the top of the data home, pid files at
+its top, in `run/` and in `workspace/sim-mirror/`, `session_map.json` and the
+two pid lists at its top, and `skills/auto/`. An `outbox/` folder at the top
+of the data home is left out too, and so is the outbox Kiro Crew writes in
+your workspace folder when you set that folder inside `workspace/`,
+`plan_memory/`, `skills/` or `memory_stores/`. A
+folder or file of yours with one of those names elsewhere in `workspace/`,
+`plan_memory/`, `skills/` or `memory_stores/`, such as `workspace/app/tests/snapshots/` or a
+skill's own `auto/` folder, goes into the archive. Python's `__pycache__`
+folders are left out wherever they sit.
+
 The dashboard export leaves out folders that tools rebuild inside your
 workspace folder (`node_modules`, `.venv`, `venv` and tool caches such as
 `.pytest_cache`), and the import skips them in an older archive. A backup that

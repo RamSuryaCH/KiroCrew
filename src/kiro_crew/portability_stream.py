@@ -32,6 +32,7 @@ from types import ModuleType
 from typing import Any, cast
 
 from kiro_crew import pinned_fs
+from kiro_crew.config import loader as config_loader
 from kiro_crew.cron_service.store_location import component_source
 from kiro_crew.member_memory_backup import hold_stores_for_read
 from kiro_crew.memory_stores import MEMORY_STORES_DIR_NAME
@@ -163,6 +164,72 @@ def _keep_tree_member(rel: PurePath) -> bool:
         if posix.endswith(suffix) and is_product_tree_database(posix[: -len(suffix)]):
             return False
     return bool(_facade()._keep_for_export(rel))
+
+
+_same_file = os.path.samefile
+
+
+def _listed_spelling(parent: str, parts: tuple[str, ...]) -> tuple[str, ...]:
+    """*parts* below *parent* as the walk lists them; *parts* itself when that fails.
+
+    On a case-insensitive volume a configured ``Project`` is the folder listed as
+    ``project``: take the exact name, else the one case-insensitive match the volume
+    says is the same folder.
+    """
+    listed: list[str] = []
+    for part in parts:
+        try:
+            names = os.listdir(parent)
+            if part not in names:
+                matches = [n for n in names if n.casefold() == part.casefold()]
+                if len(matches) != 1 or not _same_file(
+                    os.path.join(parent, matches[0]), os.path.join(parent, part)
+                ):
+                    return parts
+                part = matches[0]
+        except OSError:
+            return parts
+        listed.append(part)
+        parent = os.path.join(parent, part)
+    return tuple(listed)
+
+
+def _runtime_outbox(mc_real: str) -> tuple[str, ...] | None:
+    """The runtime outbox's parts below the data home when a walk reaches it, else ``None``.
+
+    The outbox is ``workspace_root()/outbox``. By default that root sits outside the data
+    home, but ``KIROCREW_WORKSPACE`` or a saved ``workspace_dir`` can put it in a walked
+    tree. Resolved once, before the walk, so the keep filters stay lexical.
+    """
+    try:
+        root = os.path.realpath(config_loader.workspace_root(create=False))
+        rel = PurePath(root).relative_to(mc_real)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not rel.parts:
+        return None
+    # The walk names each tree by this literal spelling, whatever the volume holds.
+    walked = ("workspace", "plan_memory", "skills", MEMORY_STORES_DIR_NAME)
+    tree = next((t for t in walked if t.casefold() == rel.parts[0].casefold()), None)
+    if tree is None:
+        return None
+    if tree != rel.parts[0]:
+        try:
+            if not _same_file(os.path.join(mc_real, tree), os.path.join(mc_real, rel.parts[0])):
+                return None
+        except OSError:
+            return None
+    rest = (*rel.parts[1:], config_loader.OUTBOX_DIR_NAME)
+    return (tree, *_listed_spelling(os.path.join(mc_real, tree), rest))
+
+
+def _without_outbox(
+    outbox: tuple[str, ...] | None, keep: Callable[[PurePath], bool]
+) -> Callable[[PurePath], bool]:
+    """*keep*, also refusing every member under *outbox*."""
+    if outbox is None:
+        return keep
+    return lambda member: member.parts[: len(outbox)] != outbox and keep(member)
 
 
 def _copy_out(fd: int, dest: Path) -> None:
@@ -304,9 +371,11 @@ def _build_export_zip(
     # A memory-only export walks only the memory half of the workspace; its
     # files still count as ``workspace_files`` so the import preview reads them.
     trees = _pf.MEMORY_ONLY_TREES if memory_only else ("workspace", "plan_memory", "skills")
+    outbox = _runtime_outbox(mc_real)
+    keep = _without_outbox(outbox, _keep_tree_member)
     for dirname in trees:
         count = 0
-        for rel, fd in _pf._walk_contained(mc_real, PurePath(dirname), _keep_tree_member):
+        for rel, fd in _pf._walk_contained(mc_real, PurePath(dirname), keep):
             try:
                 # A zip member name is POSIX-separated by spec; ``as_posix()`` keeps
                 # it from depending on ``ZipInfo`` rewriting ``os.sep``.
@@ -334,7 +403,10 @@ def _build_export_zip(
     stores: set[str] = set()
     with hold_stores_for_read(Path(mc_real) / MEMORY_STORES_DIR_NAME):
         for rel, fd in _pf._walk_contained(
-            mc_real, PurePath(MEMORY_STORES_DIR_NAME), _pf._keep_store_for_export, fenced_ok=True
+            mc_real,
+            PurePath(MEMORY_STORES_DIR_NAME),
+            _without_outbox(outbox, _pf._keep_store_for_export),
+            fenced_ok=True,
         ):
             try:
                 arcname = f"{prefix}/{rel.as_posix()}"
@@ -460,8 +532,10 @@ def _measure_nonsession_footprint(
             nbytes += _pf._sqlite_logical_size(src)
 
     trees = _pf.MEMORY_ONLY_TREES if memory_only else ("workspace", "plan_memory", "skills")
+    outbox = _runtime_outbox(mc_real)
+    keep = _without_outbox(outbox, _keep_tree_member)
     for dirname in trees:
-        for rel, fd in _pf._walk_contained(mc_real, PurePath(dirname), _keep_tree_member):
+        for rel, fd in _pf._walk_contained(mc_real, PurePath(dirname), keep):
             try:
                 members += 1
                 nbytes += os.fstat(fd).st_size
@@ -474,7 +548,10 @@ def _measure_nonsession_footprint(
 
     with hold_stores_for_read(Path(mc_real) / MEMORY_STORES_DIR_NAME):
         for rel, fd in _pf._walk_contained(
-            mc_real, PurePath(MEMORY_STORES_DIR_NAME), _pf._keep_store_for_export, fenced_ok=True
+            mc_real,
+            PurePath(MEMORY_STORES_DIR_NAME),
+            _without_outbox(outbox, _pf._keep_store_for_export),
+            fenced_ok=True,
         ):
             try:
                 if is_product_tree_database(rel.as_posix()):

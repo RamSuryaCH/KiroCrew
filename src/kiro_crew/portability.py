@@ -95,6 +95,7 @@ from kiro_crew.portability_archive import (
     MEMORY_ONLY_FILES,
     MEMORY_ONLY_TREES,
     REBUILDABLE_DIRS,
+    ROOT_RUNTIME_FILES,
     _chat_stem,
     _entry_is_link,
     _is_damaged_segment,
